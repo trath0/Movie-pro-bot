@@ -1,7 +1,4 @@
-import os
-import re
-import json
-import time
+import os, re, json, time
 from config import Config
 
 DB_FILE = "database.json"
@@ -14,46 +11,23 @@ def parse_media_metadata(title: str) -> dict:
     t = title.lower()
     season_match = re.search(r"\b(?:s|season)\s*0?(\d{1,2})\b", t)
     season = f"S{int(season_match.group(1)):02d}" if season_match else None
-
     ep_match = re.search(r"\b(?:e|ep|episode)\s*0?(\d{1,3})\b", t)
     episode = f"E{int(ep_match.group(1)):02d}" if ep_match else None
-
     quality = "HD"
     for q in ["2160p", "4k", "1080p", "720p", "480p", "360p", "hdrip", "bluray", "web-dl"]:
         if q in t:
             quality = q.upper()
             break
-
     langs = []
-    lang_map = {
-        "hindi": "Hindi", "english": "English", "tamil": "Tamil",
-        "telugu": "Telugu", "malayalam": "Malayalam", "kannada": "Kannada",
-        "gujarati": "Gujarati", "dual": "Dual Audio", "multi": "Multi Audio"
-    }
+    lang_map = {"hindi": "Hindi", "english": "English", "tamil": "Tamil", "telugu": "Telugu", "malayalam": "Malayalam", "kannada": "Kannada", "gujarati": "Gujarati", "dual": "Dual Audio", "multi": "Multi Audio"}
     for key, val in lang_map.items():
         if key in t and val not in langs:
             langs.append(val)
     language = ", ".join(langs) if langs else "Hindi/Orig"
-
-    return {
-        "is_series": bool(season or episode),
-        "season": season,
-        "episode": episode,
-        "quality": quality,
-        "language": language
-    }
+    return {"is_series": bool(season or episode), "season": season, "episode": episode, "quality": quality, "language": language}
 
 def load_db():
-    default_data = {
-        "movies": [],
-        "users": {},
-        "vip": [],
-        "settings": {
-            "imdb": Config.IMDB_ENABLED,
-            "watermark": Config.WATERMARK_TEXT,
-            "result_mode": Config.RESULT_MODE
-        }
-    }
+    default_data = {"movies": [], "users": {}, "vip": [], "settings": {"imdb": Config.IMDB_ENABLED, "watermark": Config.WATERMARK_TEXT, "result_mode": Config.RESULT_MODE}}
     if not os.path.exists(DB_FILE):
         return default_data
     try:
@@ -123,4 +97,3 @@ def search_movies_db(query: str, season_filter=None, quality_filter=None, lang_f
                 continue
             results.append((idx, movie))
     return results
-    
