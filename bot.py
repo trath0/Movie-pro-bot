@@ -31,7 +31,9 @@ if Config.SESSION_STRING:
     )
 
 SEARCH_CACHE = {}
+PAYMENT_WAIT = {}  # {user_id: {"plan": "1 Month", "amount": "49"}}
 
+# --- Helpers ---
 def get_force_chat():
     fc = str(Config.FORCE_CHANNEL).strip()
     if not fc:
@@ -163,6 +165,7 @@ async def fetch_imdb_info(query: str):
         print(f"[IMDb Error] {e}")
     return None
 
+# --- Auto-Index New Posts From Database Channel ---
 @app.on_message(filters.chat(Config.DB_CHANNEL_ID) & (filters.document | filters.video | filters.text))
 async def auto_index_handler(client, message):
     clean_title, size_str = extract_movie_info(message)
@@ -176,54 +179,76 @@ async def auto_index_handler(client, message):
     if added:
         print(f"[Indexed] {clean_title} ({size_str})")
 
+# --- Fixed /index Scanner (Supports Both User Session & Bot API) ---
 @app.on_message(filters.command(["index", "Index"]) & filters.user(Config.ADMIN_ID))
 async def index_old_messages(client, message):
-    if not user_client:
-        return await message.reply_text(
-            "<b>⚠️ <code>SESSION_STRING</code> ꜱᴇᴛ ɴᴀʜɪ ʜᴀɪ!</b>\n\n"
-            "💡 <b>ᴀᴀꜱᴀɴ ᴛᴀʀɪᴋᴀ:</b> ᴀᴘɴᴇ ᴄʜᴀɴɴᴇʟ ᴋɪ ᴘᴜʀᴀɴɪ ꜰɪʟᴇꜱ ᴋᴏ ꜱᴇʟᴇᴄᴛ ᴋᴀʀᴋᴇ <b>ᴜꜱɪ ᴄʜᴀɴɴᴇʟ ᴍᴇɪɴ ꜰᴏʀᴡᴀʀᴅ</b> ᴋᴀʀ ᴅᴇɪɴ—ʙᴏᴛ ꜱᴀʙᴋᴏ ᴀᴜᴛᴏ-ꜱᴀᴠᴇ ᴋᴀʀ ʟᴇɢᴀ!"
-        )
-
-    sts = await message.reply_text("<b>⏳ ᴄʜᴀɴɴᴇʟ ʜɪꜱᴛᴏʀʏ ꜱᴄᴀɴ ꜱʜᴜʀᴜ ʜᴏ ʀᴀʜɪ ʜᴀɪ...</b>")
     db = db_helper.load_db()
     existing_ids = {m.get("msg_id") for m in db["movies"] if "msg_id" in m}
-    saved, scanned = 0, 0
 
-    try:
-        if not user_client.is_connected:
-            await user_client.start()
+    # Mode 1: Full History Scan via SESSION_STRING
+    if user_client:
+        sts = await message.reply_text("<b>⏳ ᴄʜᴀɴɴᴇʟ ʜɪꜱᴛᴏʀʏ ꜱᴄᴀɴ ꜱʜᴜʀᴜ ʜᴏ ʀᴀʜɪ ʜᴀɪ...</b>")
+        saved, scanned = 0, 0
+        try:
+            if not user_client.is_connected:
+                await user_client.start()
 
-        async for msg in user_client.get_chat_history(Config.DB_CHANNEL_ID):
-            scanned += 1
-            if scanned % 200 == 0:
-                try:
-                    await sts.edit_text(f"<b>⏳ ꜱᴄᴀɴɴᴇᴅ: <code>{scanned}</code> | ɴᴇᴡ ꜱᴀᴠᴇᴅ: <code>{saved}</code>...</b>")
-                except Exception:
-                    pass
+            async for msg in user_client.get_chat_history(Config.DB_CHANNEL_ID):
+                scanned += 1
+                if scanned % 100 == 0:
+                    try:
+                        await sts.edit_text(f"<b>⏳ ꜱᴄᴀɴɴᴇᴅ: <code>{scanned}</code> | ɴᴇᴡ ꜱᴀᴠᴇᴅ: <code>{saved}</code>...</b>")
+                    except Exception:
+                        pass
 
-            if msg.id in existing_ids:
-                continue
+                if msg.id in existing_ids:
+                    continue
 
-            if msg.document or msg.video or msg.text or msg.caption:
-                clean_title, size_str = extract_movie_info(msg)
-                if clean_title:
-                    meta = db_helper.parse_media_metadata(clean_title)
-                    entry = {"title": clean_title, "msg_id": msg.id, "size": size_str}
-                    entry.update(meta)
-                    db["movies"].append(entry)
-                    existing_ids.add(msg.id)
-                    saved += 1
-    except Exception as e:
-        return await sts.edit_text(f"<b>❌ ꜱᴄᴀɴ ᴇʀʀᴏʀ:</b> <code>{e}</code>")
+                if msg.document or msg.video or msg.text or msg.caption:
+                    clean_title, size_str = extract_movie_info(msg)
+                    if clean_title:
+                        meta = db_helper.parse_media_metadata(clean_title)
+                        entry = {"title": clean_title, "msg_id": msg.id, "size": size_str}
+                        entry.update(meta)
+                        db["movies"].append(entry)
+                        existing_ids.add(msg.id)
+                        saved += 1
+        except Exception as e:
+            return await sts.edit_text(f"<b>❌ ꜱᴄᴀɴ ᴇʀʀᴏʀ:</b> <code>{e}</code>")
 
-    db_helper.save_db(db)
-    await sts.edit_text(
-        f"<b>✅ ᴄʜᴀɴɴᴇʟ ꜱᴄᴀɴ ᴄᴏᴍᴘʟᴇᴛᴇ!\n\n"
-        f"🔍 ᴛᴏᴛᴀʟ ꜱᴄᴀɴɴᴇᴅ: <code>{scanned}</code>\n"
-        f"🆕 ɴᴇᴡ ᴍᴏᴠɪᴇꜱ ꜱᴀᴠᴇᴅ: <code>{saved}</code>\n"
-        f"🎬 ᴛᴏᴛᴀʟ ᴅᴀᴛᴀʙᴀꜱᴇ: <code>{len(db['movies'])}</code></b>"
+        db_helper.save_db(db)
+        return await sts.edit_text(
+            f"<b>✅ ᴄʜᴀɴɴᴇʟ ꜱᴄᴀɴ ᴄᴏᴍᴘʟᴇᴛᴇ!\n\n"
+            f"🔍 ᴛᴏᴛᴀʟ ꜱᴄᴀɴɴᴇᴅ: <code>{scanned}</code>\n"
+            f"🆕 ɴᴇᴡ ᴍᴏᴠɪᴇꜱ ꜱᴀᴠᴇᴅ: <code>{saved}</code>\n"
+            f"🎬 ᴛᴏᴛᴀʟ ᴅᴀᴛᴀʙᴀꜱᴇ: <code>{len(db['movies'])}</code></b>"
+        )
+
+    # Mode 2: Without SESSION_STRING (Reply to forwarded channel post OR Bulk Forward Guide)
+    if message.reply_to_message and message.reply_to_message.forward_from_chat:
+        f_chat = message.reply_to_message.forward_from_chat
+        f_msg_id = message.reply_to_message.forward_from_message_id
+        if f_chat.id != Config.DB_CHANNEL_ID:
+            return await message.reply_text(
+                f"<b>❌ ᴄʜᴀɴɴᴇʟ ɪᴅ ᴍɪꜱᴍᴀᴛᴄʜ!</b>\n"
+                f"• ꜰᴏʀᴡᴀʀᴅᴇᴅ ᴄʜᴀɴɴᴇʟ: <code>{f_chat.id}</code>\n"
+                f"• <code>DB_CHANNEL_ID</code>: <code>{Config.DB_CHANNEL_ID}</code>"
+            )
+        if f_msg_id in existing_ids:
+            return await message.reply_text("<b>ℹ️ ʏᴇʜ ᴍᴏᴠɪᴇ ᴘᴇʜʟᴇ ꜱᴇ ᴅᴀᴛᴀʙᴀꜱᴇ ᴍᴇɪɴ ꜱᴀᴠᴇ ʜᴀɪ!</b>")
+
+        clean_title, size_str = extract_movie_info(message.reply_to_message)
+        if clean_title:
+            db_helper.add_movie_entry({"title": clean_title, "msg_id": f_msg_id, "size": size_str})
+            return await message.reply_text(f"<b>✅ ꜱᴀᴠᴇᴅ:</b> <code>{clean_title}</code>")
+
+    await message.reply_text(
+        "<b>📥 ᴘᴜʀᴀɴɪ ᴍᴏᴠɪᴇꜱ ꜱᴄᴀɴ ᴋᴀʀɴᴇ ᴋᴇ 2 ᴛᴀʀɪᴋᴇ:</b>\n\n"
+        "<b>1️⃣ ꜱᴀʙꜱᴇ ᴀᴀꜱᴀɴ (10 ꜱᴇᴄᴏɴᴅ):</b> ᴀᴘɴᴇ ᴅᴀᴛᴀʙᴀꜱᴇ ᴄʜᴀɴɴᴇʟ ᴍᴇɪɴ ᴊᴀʏᴇɪɴ -> ᴘᴜʀᴀɴɪ ꜰɪʟᴇꜱ ᴋᴏ <b>ꜱᴇʟᴇᴄᴛ</b> ᴋᴀʀᴋᴇ <b>ᴜꜱɪ ᴄʜᴀɴɴᴇʟ ᴍᴇɪɴ ᴅᴏʙᴀʀᴀ ꜰᴏʀᴡᴀʀᴅ</b> ᴋᴀʀ ᴅᴇɪɴ (ʙᴏᴛ ꜱᴀʙᴋᴏ ᴀᴜᴛᴏ-ꜱᴀᴠᴇ ᴋᴀʀ ʟᴇɢᴀ).\n\n"
+        "<b>2️⃣ ᴏɴᴇ-ᴄʟɪᴄᴋ ᴀᴜᴛᴏ ꜱᴄᴀɴ:</b> ʀᴀɪʟᴡᴀʏ ᴠᴀʀɪᴀʙʟᴇꜱ ᴍᴇɪɴ <code>SESSION_STRING</code> ᴀᴅᴅ ᴋᴀʀᴋᴇ <code>/index</code> ʙʜᴇᴊᴇɪɴ—ᴘᴏᴏʀᴀ ᴄʜᴀɴɴᴇʟ 1 ꜱᴇ ᴀᴀᴋʜɪʀɪ ᴛᴀᴋ ꜱᴄᴀɴ ʜᴏ ᴊᴀʏᴇɢᴀ!"
     )
 
+# --- Admin Settings Panel (/settings) ---
 def get_settings_markup():
     s = db_helper.get_settings()
     imdb_status = "✅ ON" if s.get("imdb", True) else "❌ OFF"
@@ -254,6 +279,7 @@ async def set_wm_cmd(client, message):
     db_helper.update_setting("watermark", wm)
     await message.reply_text(f"<b>✅ ᴡᴀᴛᴇʀᴍᴀʀᴋ ᴜᴘᴅᴀᴛᴇᴅ:</b>\n<code>{wm}</code>")
 
+# --- Start & Deep-Links ---
 @app.on_message(filters.command("start") & filters.private)
 async def start_handler(client, message):
     user_id = message.from_user.id
@@ -334,6 +360,7 @@ async def start_handler(client, message):
     ])
     await message.reply_text(script.START_TXT.format(message.from_user.mention), reply_markup=btn)
 
+# --- Search Results Formatter ---
 def build_search_response(bot_username: str, query: str, results: list, season=None, quality=None, lang=None):
     settings = db_helper.get_settings()
     mode = settings.get("result_mode", "button")
@@ -389,222 +416,66 @@ def build_search_response(bot_username: str, query: str, results: list, season=N
             ])
         return header, InlineKeyboardMarkup(btn_rows)
 
+# --- Receive Payment Screenshot From User & Forward to Admin ---
+@app.on_message(filters.photo & filters.private)
+async def payment_screenshot_handler(client, message):
+    user_id = message.from_user.id
+    if user_id == Config.ADMIN_ID:
+        return
+
+    plan_info = PAYMENT_WAIT.pop(user_id, {"plan": "VIP Plan", "amount": "?"})
+    admin_caption = (
+        f"<b>💳 ɴᴇᴡ ᴠɪᴘ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ!</b>\n\n"
+        f"👤 <b>ᴜꜱᴇʀ:</b> {message.from_user.mention} (<code>{user_id}</code>)\n"
+        f"📦 <b>ᴘʟᴀɴ:</b> {plan_info['plan']} (₹{plan_info['amount']})\n\n"
+        f"<i>👇 ɴɪᴄʜᴇ ʙᴜᴛᴛᴏɴ ᴅᴀʙᴀ ᴋᴀʀ 1-ᴄʟɪᴄᴋ ᴍᴇɪɴ ᴠɪᴘ ᴀᴄᴛɪᴠᴀᴛᴇ ᴋᴀʀᴇɪɴ:</i>"
+    )
+    admin_btns = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Approve 1M", callback_data=f"apv_{user_id}_1M"),
+            InlineKeyboardButton("✅ Approve 3M", callback_data=f"apv_{user_id}_3M"),
+            InlineKeyboardButton("✅ Lifetime", callback_data=f"apv_{user_id}_LT")
+        ],
+        [InlineKeyboardButton("❌ Reject Payment", callback_data=f"rej_{user_id}")]
+    ])
+
+    await client.send_photo(
+        chat_id=Config.ADMIN_ID,
+        photo=message.photo.file_id,
+        caption=admin_caption,
+        reply_markup=admin_btns
+    )
+    await message.reply_text(
+        "<b>✅ ᴀᴀᴘᴋᴀ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ ᴀᴅᴍɪɴ ᴋᴏ ʙʜᴇᴊ ᴅɪʏᴀ ɢᴀʏᴀ ʜᴀɪ!</b>\n\n"
+        "⏳ <i>ᴠᴇʀɪꜰʏ ʜᴏᴛᴇ ʜɪ ᴀᴀᴘᴋᴀ ᴠɪᴘ ᴀᴄᴄᴇꜱꜱ ᴀᴜᴛᴏᴍᴀᴛɪᴄ ᴀᴄᴛɪᴠᴀᴛᴇ ʜᴏ ᴊᴀʏᴇɢᴀ.</i>"
+    )
+
+# --- Callback Handler ---
 @app.on_callback_query()
 async def callback_handler(client, query):
     data = query.data
     user_id = query.from_user.id
 
+    # 1. Plan Selection Menu (Price Buttons)
     if data == "vip_menu":
-        support_url = f"https://t.me/{Config.SUPPORT_USER}" if Config.SUPPORT_USER else f"tg://user?id={Config.ADMIN_ID}"
         btn = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("🥉 ₹49 (1M QR)", callback_data="qr_49_1_Month"),
-                InlineKeyboardButton("🥈 ₹119 (3M QR)", callback_data="qr_119_3_Months")
-            ],
-            [InlineKeyboardButton("🥇 ₹299 (Lifetime QR)", callback_data="qr_299_Lifetime")],
-            [InlineKeyboardButton("💬 ꜱᴇɴᴅ ᴘᴀʏᴍᴇɴᴛ ᴘʀᴏᴏꜰ", url=support_url)],
+            [InlineKeyboardButton("🥉 1 ᴍᴏɴᴛʜ ᴘʟᴀɴ — ₹49/-", callback_data="qr_49_1_Month")],
+            [InlineKeyboardButton("🥈 3 ᴍᴏɴᴛʜꜱ ᴘʟᴀɴ — ₹119/-", callback_data="qr_119_3_Months")],
+            [InlineKeyboardButton("🥇 ʟɪꜰᴇᴛɪᴍᴇ ᴘʟᴀɴ — ₹299/-", callback_data="qr_299_Lifetime")],
             [InlineKeyboardButton("🔙 ʙᴀᴄᴋ", callback_data="home_menu")]
         ])
-        await query.message.edit_text(script.VIP_TXT.format(Config.UPI_ID), reply_markup=btn)
+        await query.message.edit_text(script.VIP_TXT, reply_markup=btn)
 
+    # 2. Generate QR Code on Plan Click
     elif data.startswith("qr_"):
         _, amt, plan = data.split("_", 2)
         plan_clean = plan.replace("_", " ")
+        PAYMENT_WAIT[user_id] = {"plan": plan_clean, "amount": amt}
         qr_img = generate_upi_qr(int(amt), f"VIP {plan_clean}")
-        support_url = f"https://t.me/{Config.SUPPORT_USER}" if Config.SUPPORT_USER else f"tg://user?id={Config.ADMIN_ID}"
+
         btn = InlineKeyboardMarkup([
-            [InlineKeyboardButton("💬 ꜱᴇɴᴅ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ", url=support_url)],
-            [InlineKeyboardButton("🔙 ʙᴀᴄᴋ ᴛᴏ ᴘʟᴀɴꜱ", callback_data="vip_menu")]
+            [InlineKeyboardButton("📸 ꜱᴇɴᴅ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ", callback_data="ask_ss")],
+            [InlineKeyboardButton("🔄 ᴄʜᴀɴɢᴇ ᴘʟᴀɴ", callback_data="vip_menu")]
         ])
         await query.message.reply_photo(
-            photo=qr_img,
-            caption=script.QR_PAY_TXT.format(amt, Config.UPI_ID, plan_clean, user_id),
-            reply_markup=btn
-        )
-        await query.answer("QR Code Generated!")
-
-    elif data.startswith("flt_"):
-        state = SEARCH_CACHE.get(user_id)
-        if not state:
-            return await query.answer("Search expired, please type movie name again!", show_alert=True)
-        if data == "flt_reset":
-            state["season"] = None
-            state["quality"] = None
-        elif data.startswith("flt_s_"):
-            val = data.split("_", 2)[2]
-            state["season"] = None if state.get("season") == val else val
-        elif data.startswith("flt_q_"):
-            val = data.split("_", 2)[2]
-            state["quality"] = None if state.get("quality") == val else val
-
-        results = db_helper.search_movies_db(state["query"], state.get("season"), state.get("quality"))
-        text, markup = build_search_response(client.me.username, state["query"], results, state.get("season"), state.get("quality"))
-        await query.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
-
-    elif data == "toggle_imdb" and user_id == Config.ADMIN_ID:
-        curr = db_helper.get_settings().get("imdb", True)
-        db_helper.update_setting("imdb", not curr)
-        await query.message.edit_reply_markup(get_settings_markup())
-
-    elif data == "toggle_mode" and user_id == Config.ADMIN_ID:
-        curr = db_helper.get_settings().get("result_mode", "button")
-        db_helper.update_setting("result_mode", "text" if curr == "button" else "button")
-        await query.message.edit_reply_markup(get_settings_markup())
-
-    elif data == "toggle_wm" and user_id == Config.ADMIN_ID:
-        curr = db_helper.get_settings().get("watermark", "")
-        db_helper.update_setting("watermark", "" if curr else Config.WATERMARK_TEXT)
-        await query.message.edit_reply_markup(get_settings_markup())
-
-    elif data == "close_msg":
-        await query.message.delete()
-
-    elif data == "help_menu":
-        btn = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 ʙᴀᴄᴋ", callback_data="home_menu")]])
-        await query.message.edit_text(script.HELP_TXT.format(Config.VERIFY_HOURS), reply_markup=btn)
-
-    elif data == "about_menu":
-        btn = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 ʙᴀᴄᴋ", callback_data="home_menu")]])
-        await query.message.edit_text(script.ABOUT_TXT.format(client.me.mention), reply_markup=btn)
-
-    elif data == "home_menu":
-        f_link = await get_force_link(client)
-        top_row = [InlineKeyboardButton("💎 ᴠɪᴘ ᴘʟᴀɴꜱ", callback_data="vip_menu")]
-        if f_link:
-            top_row.insert(0, InlineKeyboardButton("📢 ᴜᴘᴅᴀᴛᴇꜱ", url=f_link))
-        btn = InlineKeyboardMarkup([
-            top_row,
-            [
-                InlineKeyboardButton("📚 ʜᴇʟᴘ", callback_data="help_menu"),
-                InlineKeyboardButton("🤖 ᴀʙᴏᴜᴛ", callback_data="about_menu")
-            ]
-        ])
-        await query.message.edit_text(script.START_TXT.format(query.from_user.mention), reply_markup=btn)
-
-@app.on_message(filters.command("add") & filters.user(Config.ADMIN_ID))
-async def manual_add(client, message):
-    try:
-        text = message.text.split(" ", 1)[1]
-        title, link = [x.strip() for x in text.split("|", 1)]
-        db_helper.add_movie_entry({"title": title, "url": link, "size": "LINK"})
-        await message.reply_text(f"<b>✅ ᴍᴏᴠɪᴇ ᴀᴅᴅᴇᴅ:</b> <code>{title}</code>")
-    except Exception:
-        await message.reply_text("<b>❌ ꜰᴏʀᴍᴀᴛ:</b> <code>/add Movie Name | https://link.com</code>")
-
-@app.on_message(filters.command("addvip") & filters.user(Config.ADMIN_ID))
-async def add_vip(client, message):
-    try:
-        vip_id = int(message.text.split()[1])
-        data = db_helper.load_db()
-        if vip_id not in data["vip"]:
-            data["vip"].append(vip_id)
-            db_helper.save_db(data)
-        await message.reply_text(f"<b>💎 ᴜꜱᴇʀ <code>{vip_id}</code> ɪꜱ ɴᴏᴡ ᴀ ᴠɪᴘ!</b>")
-    except Exception:
-        await message.reply_text("<b>ᴜꜱᴇ:</b> <code>/addvip 123456789</code>")
-
-@app.on_message(filters.command("delvip") & filters.user(Config.ADMIN_ID))
-async def del_vip(client, message):
-    try:
-        vip_id = int(message.text.split()[1])
-        data = db_helper.load_db()
-        if vip_id in data["vip"]:
-            data["vip"].remove(vip_id)
-            db_helper.save_db(data)
-        await message.reply_text(f"<b>🚫 ᴠɪᴘ ʀᴇᴍᴏᴠᴇᴅ ꜰᴏʀ <code>{vip_id}</code>.</b>")
-    except Exception:
-        await message.reply_text("<b>ᴜꜱᴇ:</b> <code>/delvip 123456789</code>")
-
-@app.on_message(filters.command("stats") & filters.user(Config.ADMIN_ID))
-async def stats_cmd(client, message):
-    data = db_helper.load_db()
-    await message.reply_text(
-        f"<b>📊 ʙᴏᴛ ꜱᴛᴀᴛɪꜱᴛɪᴄꜱ\n\n"
-        f"🎬 ᴛᴏᴛᴀʟ ᴍᴏᴠɪᴇꜱ: <code>{len(data['movies'])}</code>\n"
-        f"👥 ᴛᴏᴛᴀʟ ᴜꜱᴇʀꜱ: <code>{len(data['users'])}</code>\n"
-        f"💎 ᴠɪᴘ ᴜꜱᴇʀꜱ: <code>{len(data['vip'])}</code></b>"
-    )
-
-@app.on_message(filters.command("backup") & filters.user(Config.ADMIN_ID))
-async def backup_cmd(client, message):
-    if os.path.exists(db_helper.DB_FILE):
-        await message.reply_document(db_helper.DB_FILE, caption="<b>📦 ʟᴀᴛᴇꜱᴛ ᴊꜱᴏɴ ᴅᴀᴛᴀʙᴀꜱᴇ ʙᴀᴄᴋᴜᴘ</b>")
-    else:
-        await message.reply_text("<b>⚠️ ɴᴏ ᴅᴀᴛᴀʙᴀꜱᴇ ꜰɪʟᴇ ꜰᴏᴜɴᴅ.</b>")
-
-@app.on_message(filters.command("broadcast") & filters.user(Config.ADMIN_ID))
-async def broadcast_cmd(client, message):
-    if not message.reply_to_message:
-        return await message.reply_text("<b>⚠️ ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴍᴇꜱꜱᴀɢᴇ ᴡɪᴛʜ /broadcast</b>")
-    data = db_helper.load_db()
-    users = list(data["users"].keys())
-    sent, failed = 0, 0
-    sts = await message.reply_text(f"<b>⏳ ʙʀᴏᴀᴅᴄᴀꜱᴛɪɴɢ ᴛᴏ {len(users)} ᴜꜱᴇʀꜱ...</b>")
-    for uid in users:
-        try:
-            await message.reply_to_message.copy(int(uid))
-            sent += 1
-            await asyncio.sleep(0.05)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-        except Exception:
-            failed += 1
-    await sts.edit_text(f"<b>✅ ʙʀᴏᴀᴅᴄᴀꜱᴛ ᴅᴏɴᴇ!\n\n📤 ꜱᴇɴᴛ: <code>{sent}</code>\n❌ ꜰᴀɪʟᴇᴅ: <code>{failed}</code></b>")
-
-@app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "index", "Index", "settings", "setwatermark", "add", "addvip", "delvip", "stats", "backup", "broadcast"]))
-async def movie_filter(client, message):
-    if not message.from_user or message.text.startswith("/"):
-        return
-    user_id = message.from_user.id
-
-    if message.chat.type == enums.ChatType.PRIVATE:
-        if not await is_subscribed(client, user_id):
-            f_link = await get_force_link(client)
-            buttons = [[InlineKeyboardButton("📢 ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=f_link)]] if f_link else []
-            return await message.reply_text(script.FORCE_SUB_TXT, reply_markup=InlineKeyboardMarkup(buttons) if buttons else None)
-
-    query = message.text.strip()
-    if len(query) < 2:
-        return
-
-    results = db_helper.search_movies_db(query)
-    if not results:
-        if message.chat.type == enums.ChatType.PRIVATE:
-            await message.reply_text(
-                f"<b>❌ ɴᴏ ʀᴇꜱᴜʟᴛꜱ ꜰᴏᴜɴᴅ ꜰᴏʀ <code>{query}</code>\n\n"
-                f"💡 <i>ᴄʜᴇᴄᴋ ꜱᴘᴇʟʟɪɴɢ ᴏʀ ʀᴇǫᴜᴇꜱᴛ ᴀᴅᴍɪɴ!</i></b>"
-            )
-        return
-
-    SEARCH_CACHE[user_id] = {"query": query, "season": None, "quality": None}
-    text, markup = build_search_response(client.me.username, query, results)
-
-    settings = db_helper.get_settings()
-    sent_msgs = []
-    if settings.get("imdb", True):
-        imdb = await fetch_imdb_info(query)
-        if imdb and imdb.get("poster"):
-            imdb_caption = (
-                f"<b>🎥 <a href='{imdb['imdb_url']}'>{imdb['title']} ({imdb['year']})</a></b>\n"
-                f"📌 <b>ᴛʏᴘᴇ:</b> {imdb['type']}\n"
-                f"🎭 <b>ᴄᴀꜱᴛ:</b> <i>{imdb['stars']}</i>\n\n"
-                f"{text}"
-            )
-            try:
-                msg = await message.reply_photo(photo=imdb["poster"], caption=imdb_caption[:1024], reply_markup=markup)
-                sent_msgs.append(msg)
-            except Exception:
-                msg = await message.reply_text(text, reply_markup=markup, disable_web_page_preview=True)
-                sent_msgs.append(msg)
-        else:
-            msg = await message.reply_text(text, reply_markup=markup, disable_web_page_preview=True)
-            sent_msgs.append(msg)
-    else:
-        msg = await message.reply_text(text, reply_markup=markup, disable_web_page_preview=True)
-        sent_msgs.append(msg)
-
-    if Config.AUTO_DELETE_SECONDS > 0 and sent_msgs:
-        asyncio.create_task(auto_delete_task(sent_msgs, Config.AUTO_DELETE_SECONDS))
-
-print("🚀 MovieFilterPro v2.0 Started Successfully!")
-app.run()
+            photo=qr
