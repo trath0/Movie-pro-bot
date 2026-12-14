@@ -185,7 +185,6 @@ async def index_old_messages(client, message):
     db = db_helper.load_db()
     existing_ids = {m.get("msg_id") for m in db["movies"] if "msg_id" in m}
 
-    # Mode 1: Full History Scan via SESSION_STRING
     if user_client:
         sts = await message.reply_text("<b>⏳ ᴄʜᴀɴɴᴇʟ ʜɪꜱᴛᴏʀʏ ꜱᴄᴀɴ ꜱʜᴜʀᴜ ʜᴏ ʀᴀʜɪ ʜᴀɪ...</b>")
         saved, scanned = 0, 0
@@ -224,7 +223,6 @@ async def index_old_messages(client, message):
             f"🎬 ᴛᴏᴛᴀʟ ᴅᴀᴛᴀʙᴀꜱᴇ: <code>{len(db['movies'])}</code></b>"
         )
 
-    # Mode 2: Without SESSION_STRING (Reply to forwarded channel post OR Bulk Forward Guide)
     if message.reply_to_message and message.reply_to_message.forward_from_chat:
         f_chat = message.reply_to_message.forward_from_chat
         f_msg_id = message.reply_to_message.forward_from_message_id
@@ -248,7 +246,7 @@ async def index_old_messages(client, message):
         "<b>2️⃣ ᴏɴᴇ-ᴄʟɪᴄᴋ ᴀᴜᴛᴏ ꜱᴄᴀɴ:</b> ʀᴀɪʟᴡᴀʏ ᴠᴀʀɪᴀʙʟᴇꜱ ᴍᴇɪɴ <code>SESSION_STRING</code> ᴀᴅᴅ ᴋᴀʀᴋᴇ <code>/index</code> ʙʜᴇᴊᴇɪɴ—ᴘᴏᴏʀᴀ ᴄʜᴀɴɴᴇʟ 1 ꜱᴇ ᴀᴀᴋʜɪʀɪ ᴛᴀᴋ ꜱᴄᴀɴ ʜᴏ ᴊᴀʏᴇɢᴀ!"
     )
 
-# --- Admin Settings Panel (/settings) ---
+# --- Admin Settings Panel (/settings, /setting, /admin) ---
 def get_settings_markup():
     s = db_helper.get_settings()
     imdb_status = "✅ ON" if s.get("imdb", True) else "❌ OFF"
@@ -261,7 +259,7 @@ def get_settings_markup():
         [InlineKeyboardButton("❌ ᴄʟᴏꜱᴇ", callback_data="close_msg")]
     ])
 
-@app.on_message(filters.command("settings") & filters.user(Config.ADMIN_ID))
+@app.on_message(filters.command(["settings", "setting", "admin"]) & filters.user(Config.ADMIN_ID))
 async def settings_cmd(client, message):
     s = db_helper.get_settings()
     await message.reply_text(
@@ -478,4 +476,6 @@ async def callback_handler(client, query):
             [InlineKeyboardButton("🔄 ᴄʜᴀɴɢᴇ ᴘʟᴀɴ", callback_data="vip_menu")]
         ])
         await query.message.reply_photo(
-            photo=qr
+            photo=qr_img,
+            caption=script.QR_PAY_TXT.format(amt, plan_clean, Config.UPI_ID, user_id),
+           
