@@ -1,9 +1,15 @@
 import os
+import re
 import json
 import time
 from config import Config
 
 DB_FILE = "database.json"
+
+def clean_text(text: str) -> str:
+    # Dots, underscores, hyphens hata kar clean words banata hai
+    cleaned = re.sub(r"[._\-]+", " ", text.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 def load_db():
     if not os.path.exists(DB_FILE):
@@ -47,10 +53,12 @@ def add_movie_entry(entry: dict):
 
 def search_movies_db(query: str):
     db = load_db()
-    q_words = query.lower().split()
+    q_words = clean_text(query).split()
+    if not q_words:
+        return []
     results = []
     for idx, movie in enumerate(db["movies"]):
-        title_lower = movie["title"].lower()
-        if all(word in title_lower for word in q_words):
+        title_clean = clean_text(movie["title"])
+        if all(word in title_clean for word in q_words):
             results.append((idx, movie))
     return results
