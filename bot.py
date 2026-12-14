@@ -18,6 +18,26 @@ app = Client(
 )
 
 # --- Helper Functions ---
+def get_force_chat():
+    fc = str(Config.FORCE_CHANNEL).strip()
+    if not fc:
+        return None
+    if fc.lstrip("-").isdigit():
+        return int(fc)
+    return fc
+
+async def get_force_link(client):
+    fc = get_force_chat()
+    if not fc:
+        return None
+    if isinstance(fc, str):
+        return f"https://t.me/{fc}"
+    try:
+        chat = await client.get_chat(fc)
+        return chat.invite_link or await client.export_chat_invite_link(fc)
+    except Exception:
+        return None
+
 async def get_short_link(long_url: str) -> str:
     if not Config.SHORTENER_API:
         return long_url
@@ -33,10 +53,11 @@ async def get_short_link(long_url: str) -> str:
     return long_url
 
 async def is_subscribed(client, user_id: int) -> bool:
-    if not Config.FORCE_CHANNEL:
+    fc = get_force_chat()
+    if not fc:
         return True
     try:
-        member = await client.get_chat_member(Config.FORCE_CHANNEL, user_id)
+        member = await client.get_chat_member(fc, user_id)
         return member.status not in [enums.ChatMemberStatus.LEFT, enums.ChatMemberStatus.BANNED]
     except UserNotParticipant:
         return False
@@ -62,17 +83,14 @@ def human_readable_size(size_bytes: int) -> str:
         size_bytes /= 1024
     return f"{size_bytes:.1f} TB"
 
-# --- Auto-Index From Database Channel ---
-@app.on_message(filters.chat(Config.DB_CHANNEL_ID) & (filters.document | filters.video | filters.text))
-async def auto_index_handler(client, message):
+def extract_movie_info(message):
     title = ""
     size_str = "FILE"
-
     if message.document:
-        title = message.document.file_name
+        title = message.document.file_name or message.caption or ""
         size_str = human_readable_size(message.document.file_size)
     elif message.video:
-        title = message.video.file_name or message.caption
+        title = message.video.file_name or message.caption or ""
         size_str = human_readable_size(message.video.file_size)
     elif message.caption:
         title = message.caption.split("\n")[0]
@@ -81,10 +99,15 @@ async def auto_index_handler(client, message):
         title = message.text.split("\n")[0]
         size_str = "LINK"
 
-    if not title:
-        return
-
     clean_title = title.replace(".", " ").replace("_", " ").strip()
+    return clean_title, size_str
+
+# --- Auto-Index New Posts From Database Channel ---
+@app.on_message(filters.chat(Config.DB_CHANNEL_ID) & (filters.document | filters.video | filters.text))
+async def auto_index_handler(client, message):
+    clean_title, size_str = extract_movie_info(message)
+    if not clean_title:
+        return
     added = db_helper.add_movie_entry({
         "title": clean_title,
         "msg_id": message.id,
@@ -93,6 +116,53 @@ async def auto_index_handler(client, message):
     if added:
         print(f"[Indexed] {clean_title} ({size_str})")
 
+# --- Bulk Scan Old Channel Messages (/index) ---
+@app.on_message(filters.command("index") & filters.user(Config.ADMIN_ID))
+async def index_old_messages(client, message):
+    if not message.reply_to_message or not message.reply_to_message.forward_from_message_id:
+        return await message.reply_text(
+            "<b>📥 ᴘᴜʀᴀɴɪ ᴍᴏᴠɪᴇꜱ ꜱᴄᴀɴ ᴋᴀʀɴᴇ ᴋᴀ ᴛᴀʀɪᴋᴀ:</b>\n\n"
+            "1️⃣ ᴀᴘɴᴇ ᴅᴀᴛᴀʙᴀꜱᴇ ᴄʜᴀɴɴᴇʟ ᴋɪ <b>ᴀᴀᴋʜɪʀɪ (ʟᴀᴛᴇꜱᴛ) ᴘᴏꜱᴛ</b> ᴋᴏ ʏᴀʜᴀ ʙᴏᴛ ᴍᴇɪɴ ꜰᴏʀᴡᴀʀᴅ ᴋᴀʀᴇɪɴ.\n"
+            "2️⃣ ᴜꜱ ꜰᴏʀᴡᴀʀᴅᴇᴅ ᴍᴇꜱꜱᴀɢᴇ ᴘᴀʀ ʀᴇᴘʟʏ ᴋᴀʀᴋᴇ <code>/index</code> ʟɪᴋʜᴇɪɴ."
+        )
+
+    last_msg_id = message.reply_to_message.forward_from_message_id
+    sts = await message.reply_text(f"<b>⏳ ꜱᴄᴀɴɴɪɴɢ 1 ᴛᴏ {last_msg_id} ᴍᴇꜱꜱᴀɢᴇꜱ ꜰʀᴏᴍ ᴅᴀᴛᴀʙᴀꜱᴇ ᴄʜᴀɴɴᴇʟ...</b>")
+
+    db = db_helper.load_db()
+    existing_ids = {m.get("msg_id") for m in db["movies"] if "msg_id" in m}
+    saved = 0
+
+    for batch_start in range(1, last_msg_id + 1, 200):
+        batch_ids = list(range(batch_start, min(batch_start + 200, last_msg_id + 1)))
+        try:
+            msgs = await client.get_messages(Config.DB_CHANNEL_ID, batch_ids)
+            for msg in msgs:
+                if not msg or msg.empty or msg.id in existing_ids:
+                    continue
+                if msg.document or msg.video or msg.text or msg.caption:
+                    clean_title, size_str = extract_movie_info(msg)
+                    if clean_title:
+                        db["movies"].append({
+                            "title": clean_title,
+                            "msg_id": msg.id,
+                            "size": size_str
+                        })
+                        existing_ids.add(msg.id)
+                        saved += 1
+            await asyncio.sleep(0.5)
+        except FloodWait as e:
+            await asyncio.sleep(e.value)
+        except Exception as e:
+            print(f"[Index Batch Error] {e}")
+
+    db_helper.save_db(db)
+    await sts.edit_text(
+        f"<b>✅ ɪɴᴅᴇxɪɴɢ ᴄᴏᴍᴘʟᴇᴛᴇ!\n\n"
+        f"🆕 ɴᴇᴡ ᴍᴏᴠɪᴇꜱ ᴀᴅᴅᴇᴅ: <code>{saved}</code>\n"
+        f"🎬 ᴛᴏᴛᴀʟ ᴅᴀᴛᴀʙᴀꜱᴇ: <code>{len(db['movies'])}</code></b>"
+    )
+
 # --- Start & Deep-Links ---
 @app.on_message(filters.command("start") & filters.private)
 async def start_handler(client, message):
@@ -100,21 +170,20 @@ async def start_handler(client, message):
     db_helper.add_user(user_id)
 
     if not await is_subscribed(client, user_id):
-        btn = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📢 ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=f"https://t.me/{Config.FORCE_CHANNEL}")],
-            [InlineKeyboardButton("🔄 ᴛʀʏ ᴀɢᴀɪɴ", url=f"https://t.me/{client.me.username}?start=check")]
-        ])
-        return await message.reply_text(script.FORCE_SUB_TXT, reply_markup=btn)
+        f_link = await get_force_link(client)
+        buttons = []
+        if f_link:
+            buttons.append([InlineKeyboardButton("📢 ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=f_link)])
+        buttons.append([InlineKeyboardButton("🔄 ᴛʀʏ ᴀɢᴀɪɴ", url=f"https://t.me/{client.me.username}?start=check")])
+        return await message.reply_text(script.FORCE_SUB_TXT, reply_markup=InlineKeyboardMarkup(buttons))
 
     if len(message.command) > 1:
         payload = message.command[1]
 
-        # Verification Callback
         if payload == f"verify_{user_id}":
             db_helper.set_verified(user_id)
             return await message.reply_text(script.VERIFIED_SUCCESS_TXT.format(Config.VERIFY_HOURS))
 
-        # Movie Delivery
         if payload.startswith("get_"):
             try:
                 index = int(payload.split("_")[1])
@@ -155,11 +224,13 @@ async def start_handler(client, message):
                     asyncio.create_task(auto_delete_task([sent_msg, warn_msg], Config.AUTO_DELETE_SECONDS))
                 return
 
+    f_link = await get_force_link(client)
+    top_row = [InlineKeyboardButton("💎 ᴠɪᴘ ᴘʟᴀɴꜱ", callback_data="vip_menu")]
+    if f_link:
+        top_row.insert(0, InlineKeyboardButton("📢 ᴜᴘᴅᴀᴛᴇꜱ", url=f_link))
+
     btn = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📢 ᴜᴘᴅᴀᴛᴇꜱ", url=f"https://t.me/{Config.FORCE_CHANNEL}"),
-            InlineKeyboardButton("💎 ᴠɪᴘ ᴘʟᴀɴꜱ", callback_data="vip_menu")
-        ],
+        top_row,
         [
             InlineKeyboardButton("📚 ʜᴇʟᴘ", callback_data="help_menu"),
             InlineKeyboardButton("🤖 ᴀʙᴏᴜᴛ", callback_data="about_menu")
@@ -192,11 +263,12 @@ async def callback_handler(client, query):
         btn = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 ʙᴀᴄᴋ", callback_data="home_menu")]])
         await query.message.edit_text(script.ABOUT_TXT.format(client.me.mention), reply_markup=btn)
     elif data == "home_menu":
+        f_link = await get_force_link(client)
+        top_row = [InlineKeyboardButton("💎 ᴠɪᴘ ᴘʟᴀɴꜱ", callback_data="vip_menu")]
+        if f_link:
+            top_row.insert(0, InlineKeyboardButton("📢 ᴜᴘᴅᴀᴛᴇꜱ", url=f_link))
         btn = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("📢 ᴜᴘᴅᴀᴛᴇꜱ", url=f"https://t.me/{Config.FORCE_CHANNEL}"),
-                InlineKeyboardButton("💎 ᴠɪᴘ ᴘʟᴀɴꜱ", callback_data="vip_menu")
-            ],
+            top_row,
             [
                 InlineKeyboardButton("📚 ʜᴇʟᴘ", callback_data="help_menu"),
                 InlineKeyboardButton("🤖 ᴀʙᴏᴜᴛ", callback_data="about_menu")
@@ -276,7 +348,7 @@ async def broadcast_cmd(client, message):
     await sts.edit_text(f"<b>✅ ʙʀᴏᴀᴅᴄᴀꜱᴛ ᴅᴏɴᴇ!\n\n📤 ꜱᴇɴᴛ: <code>{sent}</code>\n❌ ꜰᴀɪʟᴇᴅ: <code>{failed}</code></b>")
 
 # --- Movie Filter / Search (Private & Group) ---
-@app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "add", "addvip", "delvip", "stats", "backup", "broadcast"]))
+@app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "index", "add", "addvip", "delvip", "stats", "backup", "broadcast"]))
 async def movie_filter(client, message):
     if not message.from_user or message.text.startswith("/"):
         return
@@ -284,8 +356,9 @@ async def movie_filter(client, message):
 
     if message.chat.type == enums.ChatType.PRIVATE:
         if not await is_subscribed(client, user_id):
-            btn = InlineKeyboardMarkup([[InlineKeyboardButton("📢 ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=f"https://t.me/{Config.FORCE_CHANNEL}")]])
-            return await message.reply_text(script.FORCE_SUB_TXT, reply_markup=btn)
+            f_link = await get_force_link(client)
+            buttons = [[InlineKeyboardButton("📢 ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=f_link)]] if f_link else []
+            return await message.reply_text(script.FORCE_SUB_TXT, reply_markup=InlineKeyboardMarkup(buttons) if buttons else None)
 
     query = message.text.strip()
     if len(query) < 2:
