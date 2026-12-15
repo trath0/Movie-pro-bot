@@ -204,8 +204,7 @@ async def expiry_watcher():
 
 async def startup_tasks():
     await asyncio.sleep(3)
-    if Config.BASE_URL:
-        await start_web_server(app)
+    await start_web_server(app)
     now_str = format_ist(int(time.time()))
     summary = (
         f"🚀 **MovieFilterPro v3.0 Online!**\n"

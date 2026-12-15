@@ -25,6 +25,7 @@ class Config:
 
     TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "")
     PORT = int(os.environ.get("PORT", "8080"))
-    BASE_URL = os.environ.get("BASE_URL", "")  # Railway public domain e.g. https://yourapp.up.railway.app
+    _railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    BASE_URL = os.environ.get("BASE_URL", "").strip() or (f"https://{_railway_domain}" if _railway_domain else "")
 
     WATERMARK_TEXT = os.environ.get("WATERMARK_TEXT", "📢 @southhindimovie476 • Join For More Movies")
