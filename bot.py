@@ -502,45 +502,28 @@ async def broadcast_cmd(client, message):
 
 @app.on_message(filters.command("index") & filters.user(Config.ADMIN_ID))
 async def index_cmd(client, message):
-    target_ch = None
     last_id = int(message.command[1]) if len(message.command) > 1 and message.command[1].isdigit() else 1000
-
+    target_ch = -1003904656626
     if message.reply_to_message and message.reply_to_message.forward_from_chat:
-        fchat = message.reply_to_message.forward_from_chat
-        target_ch = fchat.id
+        target_ch = message.reply_to_message.forward_from_chat.id
         if message.reply_to_message.forward_from_message_id:
             last_id = max(last_id, message.reply_to_message.forward_from_message_id)
-        if target_ch not in db.data["db_channels"]:
-            db.data["db_channels"].append(target_ch)
-            db.save()
-        # Force Pyrogram to cache peer from forwarded chat object
-        try:
-            await client.resolve_peer(target_ch)
-        except Exception:
-            pass
 
-    channels_to_scan = [target_ch] if target_ch else db.data["db_channels"]
     status = await message.reply_text(f"⏳ **Direct Indexing Shuru (1 to {last_id})...**")
     added = 0
-    for ch in channels_to_scan:
-        try:
-            for batch_start in range(1, last_id + 1, 200):
-                ids = list(range(batch_start, min(batch_start + 200, last_id + 1)))
-                msgs = await client.get_messages(ch, ids)
-                for msg in msgs:
-                    if not msg or msg.empty:
-                        continue
-                    media = msg.video or msg.document
-                    if media and db.add_file(msg.id, media.file_name, media.file_size, msg.caption or "", ch):
-                        added += 1
-                await asyncio.sleep(0.4)
-        except Exception as e:
-            await message.reply_text(
-                f"⚠️ **Channel `{ch}` Error:** `{e}`\n\n"
-                f"👉 **Pakka Fix (2 Steps):**\n"
-                f"1️⃣ **`South Movie Upload`** channel kholein aur usmein koi bhi ek chhota message (jaise `hi`) bhej kar delete kar dein (is se Telegram bot ko channel ka access hash bhej dega).\n"
-                f"2️⃣ Uske turant baad yahan `/index` bhej dein!"
-            )
+    try:
+        for batch_start in range(1, last_id + 1, 200):
+            ids = list(range(batch_start, min(batch_start + 200, last_id + 1)))
+            msgs = await client.get_messages(target_ch, ids)
+            for msg in msgs:
+                if not msg or msg.empty:
+                    continue
+                media = msg.video or msg.document
+                if media and db.add_file(msg.id, media.file_name, media.file_size, msg.caption or "", target_ch):
+                    added += 1
+            await asyncio.sleep(0.4)
+    except Exception as e:
+        await message.reply_text(f"Error: `{e}`")
     await status.edit_text(f"✅ **Indexing Complete!** Newly Added: **{added}** | Total DB: **{len(db.data['files'])}**")
 
 @app.on_message(filters.command("genlink") & filters.user(Config.ADMIN_ID))
