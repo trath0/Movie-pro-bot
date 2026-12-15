@@ -58,8 +58,12 @@ async def send_log(client, text: str):
     target = Config.LOG_CHANNEL_ID if Config.LOG_CHANNEL_ID else Config.ADMIN_ID
     try:
         await client.send_message(target, text, disable_web_page_preview=True)
-    except Exception as e:
-        print(f"Log Error: {e}")
+    except Exception:
+        if target != Config.ADMIN_ID:
+            try:
+                await client.send_message(Config.ADMIN_ID, text, disable_web_page_preview=True)
+            except Exception:
+                pass
 
 async def check_force_sub(client, user_id: int):
     if user_id == Config.ADMIN_ID:
