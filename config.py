@@ -10,7 +10,8 @@ class Config:
     FORCE_CHANNEL = os.environ.get("FORCE_CHANNEL", "southhindimovie476").replace("@", "")
     FORCE_LINK = os.environ.get("FORCE_LINK", "https://t.me/southhindimovie476")
     DB_CHANNEL_ID = int(os.environ.get("DB_CHANNEL_ID", "-1003904656626"))
-    LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "0"))  # Apna private Log Channel ID dalein (-100...)
+    _raw_log = os.environ.get("LOG_CHANNEL_ID", "0").strip()
+    LOG_CHANNEL_ID = int(_raw_log) if _raw_log.lstrip("-").isdigit() else _raw_log
 
     SHORTENER_API = os.environ.get("SHORTENER_API", "")
     SHORTENER_DOMAIN = os.environ.get("SHORTENER_DOMAIN", "arolinks.com")
