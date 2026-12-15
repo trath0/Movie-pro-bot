@@ -60,7 +60,7 @@ async def start_web_server(pyro_client):
             sel = "selected" if v["msg_id"] == msg_id else ""
             q_options += f'<option value="/watch/{v["msg_id"]}?token={v_tok}" {sel}>{v["label"]} ({html.escape(v["name"][:22])})</option>'
         if not q_options:
-            q_options = f'<option value="" selected>Auto HD (Original)</option>'
+            q_options = '<option value="" selected>Auto HD (Original)</option>'
 
         page_html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -132,12 +132,8 @@ async def start_web_server(pyro_client):
     box-shadow: 0 6px 20px rgba(16, 185, 129, 0.35);
   }}
   input[type="range"] {{ width: 85px; accent-color: #F43F5E; }}
-  .info-grid {{
-    display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 16px;
-  }}
-  .card {{
-    border-radius: 14px; padding: 14px 16px; line-height: 1.55; font-size: 13.5px;
-  }}
+  .info-grid {{ display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 16px; }}
+  .card {{ border-radius: 14px; padding: 14px 16px; line-height: 1.55; font-size: 13.5px; }}
   .card-creator {{
     background: linear-gradient(135deg, rgba(139,92,246,0.22), rgba(236,72,153,0.18));
     border: 1px solid #A855F7;
@@ -153,9 +149,7 @@ async def start_web_server(pyro_client):
     border: 1px solid #F59E0B;
   }}
   .card-disclaimer h3 {{ color: #FBBF24; margin-bottom: 6px; font-size: 15px; }}
-  .pill {{
-    display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; margin: 3px 4px 0 0;
-  }}
+  .pill {{ display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; margin: 3px 4px 0 0; }}
   .p-pink {{ background: #BE185D; color: #fff; }}
   .p-cyan {{ background: #0369A1; color: #fff; }}
   .p-amber {{ background: #B45309; color: #fff; }}
@@ -272,7 +266,6 @@ async def start_web_server(pyro_client):
     }}
   }}
 
-  // Double-tap Left / Right Skip
   let lastLeft = 0, lastRight = 0;
   document.getElementById('zoneLeft').addEventListener('touchend', (e) => {{
     const now = Date.now();
@@ -344,7 +337,7 @@ async def start_web_server(pyro_client):
         resp = web.StreamResponse(status=status, headers=headers)
         await resp.prepare(request)
 
-        chunk_size = 1024 * 1024  # 1MB chunks
+        chunk_size = 1024 * 1024
         offset = start // chunk_size
         skip_bytes = start % chunk_size
         sent = 0
