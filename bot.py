@@ -255,8 +255,10 @@ async def protect_new_group(client, message):
                 await client.leave_chat(chat_id)
 
 # --- DB CHANNEL AUTO-INDEX + AUTO-POST ---
-@app.on_message(filters.chat(db.data.get("db_channels", [Config.DB_CHANNEL_ID])) & (filters.video | filters.document))
+@app.on_message(filters.channel & (filters.video | filters.document))
 async def auto_index_db(client, message):
+    if message.chat.id not in db.data.get("db_channels", [Config.DB_CHANNEL_ID]):
+        return
     media = message.video or message.document
     if not media:
         return
@@ -500,21 +502,24 @@ async def broadcast_cmd(client, message):
 
 @app.on_message(filters.command("index") & filters.user(Config.ADMIN_ID))
 async def index_cmd(client, message):
-    if not Config.SESSION_STRING:
-        return await message.reply_text("⚠️ `SESSION_STRING` set nahi hai. DB channel mein files forward karein—bot auto-save kar lega!")
-    status = await message.reply_text("⏳ **Multi-DB Indexing Shuru...**")
+    last_id = int(message.command[1]) if len(message.command) > 1 and message.command[1].isdigit() else 1000
+    status = await message.reply_text(f"⏳ **Bot Direct Indexing Shuru (1 to {last_id})...**")
     added = 0
-    user_app = Client("IdxSess", api_id=Config.API_ID, api_hash=Config.API_HASH, session_string=Config.SESSION_STRING, in_memory=True)
-    await user_app.start()
     for ch in db.data["db_channels"]:
         try:
-            async for msg in user_app.get_chat_history(ch):
-                media = msg.video or msg.document
-                if media and db.add_file(msg.id, media.file_name, media.file_size, msg.caption or "", ch):
-                    added += 1
+            await client.get_chat(ch)
+            for batch_start in range(1, last_id + 1, 200):
+                ids = list(range(batch_start, min(batch_start + 200, last_id + 1)))
+                msgs = await client.get_messages(ch, ids)
+                for msg in msgs:
+                    if not msg or msg.empty:
+                        continue
+                    media = msg.video or msg.document
+                    if media and db.add_file(msg.id, media.file_name, media.file_size, msg.caption or "", ch):
+                        added += 1
+                await asyncio.sleep(0.5)
         except Exception as e:
             await message.reply_text(f"Channel `{ch}` error: `{e}`")
-    await user_app.stop()
     await status.edit_text(f"✅ **Indexing Complete!** Newly Added: **{added}** | Total DB: **{len(db.data['files'])}**")
 
 @app.on_message(filters.command("genlink") & filters.user(Config.ADMIN_ID))
