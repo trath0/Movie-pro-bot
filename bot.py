@@ -1,386 +1,1123 @@
-import os, re, io, urllib.parse, asyncio, aiohttp, qrcode
+import asyncio
+import io
+import random
+import re
+import string
+import time
+import urllib.parse
+from datetime import datetime, timedelta
+import aiohttp
+import qrcode
 from pyrogram import Client, filters, enums
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.types import (
+    InlineKeyboardMarkup, InlineKeyboardButton,
+    InlineQueryResultArticle, InputTextMessageContent
+)
 from pyrogram.errors import UserNotParticipant, FloodWait
 from config import Config
-from Script import script
-import database as db_helper
+from Script import Script
+from fonts import apply_font, FONT_LABELS
+from database import db, ist_now, format_ist
+from web_stream import start_web_server, build_links
 
-app = Client("MovieFilterPro", api_id=Config.API_ID, api_hash=Config.API_HASH, bot_token=Config.BOT_TOKEN, parse_mode=enums.ParseMode.HTML)
-user_client = Client("UserIndexer", api_id=Config.API_ID, api_hash=Config.API_HASH, session_string=Config.SESSION_STRING) if Config.SESSION_STRING else None
-SEARCH_CACHE, PAYMENT_WAIT = {}, {}
+app = Client(
+    "MovieFilterProV3",
+    api_id=Config.API_ID,
+    api_hash=Config.API_HASH,
+    bot_token=Config.BOT_TOKEN
+)
 
-def get_force_chat():
-    fc = str(Config.FORCE_CHANNEL).strip()
-    if not fc: return None
-    return int(fc) if fc.lstrip("-").isdigit() else fc
+PENDING_VERIFY = {}
+USER_COOLDOWN = {}
+SHORTENER_IDX = 0
 
-async def get_force_link(client):
-    if Config.FORCE_LINK: return Config.FORCE_LINK
-    fc = get_force_chat()
-    if not fc: return None
-    if isinstance(fc, str): return f"https://t.me/{fc}"
+HINDI_DAYS = {
+    "Monday": "Somwar (Monday)",
+    "Tuesday": "Mangalwar (Tuesday)",
+    "Wednesday": "Budhwar (Wednesday)",
+    "Thursday": "Guruwar (Thursday)",
+    "Friday": "Shukrawar (Friday)",
+    "Saturday": "Shaniwar (Saturday)",
+    "Sunday": "Raviwar (Sunday)"
+}
+
+def f_txt(text: str, section: str = "welcome") -> str:
+    style = db.data["settings"].get("fonts", {}).get(section, "normal")
+    return apply_font(text, style)
+
+def format_size(size_bytes: int) -> str:
+    if not size_bytes:
+        return "N/A"
+    for unit in ["B", "KB", "MB", "GB"]:
+        if size_bytes < 1024:
+            return f"{size_bytes:.1f} {unit}"
+        size_bytes /= 1024
+    return f"{size_bytes:.1f} TB"
+
+async def send_log(client, text: str):
+    target = Config.LOG_CHANNEL_ID if Config.LOG_CHANNEL_ID else Config.ADMIN_ID
     try:
-        chat = await client.get_chat(fc)
-        return chat.invite_link or await client.export_chat_invite_link(fc)
-    except Exception: return None
+        await client.send_message(target, text, disable_web_page_preview=True)
+    except Exception as e:
+        print(f"Log Error: {e}")
 
-async def get_short_link(long_url: str) -> str:
-    if not Config.SHORTENER_API: return long_url
-    api_url = f"https://{Config.SHORTENER_DOMAIN}/api?api={Config.SHORTENER_API}&url={long_url}"
+async def check_force_sub(client, user_id: int):
+    if user_id == Config.ADMIN_ID:
+        return True, []
+    missing = []
+    for ch in db.data.get("fsub_channels", []):
+        try:
+            member = await client.get_chat_member(ch, user_id)
+            if member.status in [enums.ChatMemberStatus.BANNED, enums.ChatMemberStatus.LEFT]:
+                missing.append(ch)
+        except UserNotParticipant:
+            missing.append(ch)
+        except Exception:
+            pass
+    return len(missing) == 0, missing
+
+def build_fsub_buttons(missing_channels, retry_url: str):
+    rows = []
+    for ch in missing_channels:
+        link = ch if str(ch).startswith("http") else f"https://t.me/{str(ch).replace('@', '')}"
+        rows.append([InlineKeyboardButton(f"📢 Join {ch}", url=link)])
+    rows.append([InlineKeyboardButton("🔄 Try Again", url=retry_url)])
+    return InlineKeyboardMarkup(rows)
+
+async def get_shortlink(url: str) -> str:
+    global SHORTENER_IDX
+    pool = db.data.get("shorteners", [])
+    if not pool:
+        return url
+    chosen = pool[SHORTENER_IDX % len(pool)]
+    SHORTENER_IDX += 1
+    api_url = f"https://{chosen['domain']}/api?api={chosen['api']}&url={urllib.parse.quote(url)}"
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(api_url, timeout=10) as resp:
                 data = await resp.json()
                 if data.get("status") == "success" and data.get("shortenedUrl"):
-                    return data.get("shortenedUrl")
-    except Exception as e: print(f"[Shortener Error] {e}")
-    return long_url
-
-async def is_subscribed(client, user_id: int) -> bool:
-    fc = get_force_chat()
-    if not fc: return True
-    try:
-        member = await client.get_chat_member(fc, user_id)
-        return member.status not in [enums.ChatMemberStatus.LEFT, enums.ChatMemberStatus.BANNED]
-    except UserNotParticipant: return False
-    except Exception: return True
-
-async def auto_delete_task(messages: list, delay: int):
-    if delay <= 0: return
-    await asyncio.sleep(delay)
-    for msg in messages:
-        try: await msg.delete()
-        except Exception: pass
-
-def human_readable_size(size_bytes: int) -> str:
-    if not size_bytes: return "LINK"
-    for unit in ["B", "KB", "MB", "GB"]:
-        if size_bytes < 1024: return f"{size_bytes:.1f} {unit}"
-        size_bytes /= 1024
-    return f"{size_bytes:.1f} TB"
-
-def extract_movie_info(message):
-    title, size_str = "", "FILE"
-    if message.document:
-        title = message.document.file_name or message.caption or ""
-        size_str = human_readable_size(message.document.file_size)
-    elif message.video:
-        title = message.video.file_name or message.caption or ""
-        size_str = human_readable_size(message.video.file_size)
-    elif message.caption:
-        title, size_str = message.caption.split("\n")[0], "POST"
-    elif message.text:
-        title, size_str = message.text.split("\n")[0], "LINK"
-    return title.replace(".", " ").replace("_", " ").strip(), size_str
-
-def generate_upi_qr(amount: int, plan_name: str) -> io.BytesIO:
-    upi_uri = f"upi://pay?pa={urllib.parse.quote(Config.UPI_ID)}&pn={urllib.parse.quote(Config.UPI_NAME)}&am={amount}&cu=INR&tn={urllib.parse.quote(plan_name)}"
-    qr = qrcode.QRCode(box_size=8, border=2)
-    qr.add_data(upi_uri)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-    bio = io.BytesIO()
-    bio.name = "upi_qr.png"
-    img.save(bio, "PNG")
-    bio.seek(0)
-    return bio
+                    return data["shortenedUrl"]
+    except Exception as e:
+        print(f"Shortener Error: {e}")
+    return url
 
 async def fetch_imdb_info(query: str):
-    clean_q = re.sub(r"\b(1080p|720p|480p|2160p|4k|hindi|english|dual|audio|bluray|web-dl|x264|x265|hevc|s\d+|e\d+|part\d+|mp4|mkv)\b", "", query.lower())
-    words = re.sub(r"[^a-z0-9\s]", " ", clean_q).strip().split()[:4]
-    if not words: return None
-    search_term = "_".join(words)
-    url = f"https://v3.sg.media-imdb.com/suggestion/{search_term[0]}/{urllib.parse.quote(search_term)}.json"
+    clean_q = urllib.parse.quote(query.strip())
+    url = f"https://v3.sg.media-imdb.com/suggestion/x/{clean_q}.json"
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, timeout=6) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    for item in data.get("d", []):
-                        if item.get("qid") in ["movie", "tvSeries", "tvMiniSeries"]:
-                            return {"title": item.get("l", query), "year": item.get("y", "N/A"), "type": "Web Series" if "tv" in item.get("qid", "") else "Movie", "stars": item.get("s", "N/A"), "poster": item.get("i", {}).get("imageUrl"), "imdb_url": f"https://www.imdb.com/title/{item.get('id')}/"}
-    except Exception as e: print(f"[IMDb Error] {e}")
+                data = await resp.json()
+                items = [d for d in data.get("d", []) if d.get("l")]
+                if items:
+                    top = items[0]
+                    return {
+                        "title": top.get("l"),
+                        "year": top.get("y", ""),
+                        "actors": top.get("s", ""),
+                        "poster": top.get("i", {}).get("imageUrl", ""),
+                        "suggestions": [x.get("l") for x in items[:3]]
+                    }
+    except Exception:
+        pass
     return None
 
-@app.on_message(filters.chat(Config.DB_CHANNEL_ID) & (filters.document | filters.video | filters.text))
-async def auto_index_handler(client, message):
-    clean_title, size_str = extract_movie_info(message)
-    if clean_title:
-        db_helper.add_movie_entry({"title": clean_title, "msg_id": message.id, "size": size_str})
+async def fetch_monthly_upcoming():
+    now = ist_now()
+    end = now + timedelta(days=30)
+    entries = []
+    # Manual entries first
+    for item in db.data.get("upcoming", []):
+        entries.append(item)
 
-@app.on_message(filters.command(["index", "Index"]) & filters.user(Config.ADMIN_ID))
-async def index_old_messages(client, message):
-    db = db_helper.load_db()
-    existing_ids = {m.get("msg_id") for m in db["movies"] if "msg_id" in m}
-    if user_client:
-        sts = await message.reply_text("<b>⏳ ᴄʜᴀɴɴᴇʟ ʜɪꜱᴛᴏʀʏ ꜱᴄᴀɴ ꜱʜᴜʀᴜ ʜᴏ ʀᴀʜɪ ʜᴀɪ...</b>")
-        saved, scanned = 0, 0
+    if Config.TMDB_API_KEY:
+        d1 = now.strftime("%Y-%m-%d")
+        d2 = end.strftime("%Y-%m-%d")
+        for rtype, plat in [("3", "🎭 Theatre"), ("4", "📺 OTT / Digital")]:
+            url = (
+                f"https://api.themoviedb.org/3/discover/movie?api_key={Config.TMDB_API_KEY}"
+                f"&region=IN&primary_release_date.gte={d1}&primary_release_date.lte={d2}"
+                f"&with_release_type={rtype}&sort_by=primary_release_date.asc"
+            )
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(url, timeout=8) as resp:
+                        data = await resp.json()
+                        for m in data.get("results", [])[:15]:
+                            rdate = m.get("release_date", "")
+                            if not rdate:
+                                continue
+                            dt = datetime.strptime(rdate, "%Y-%m-%d")
+                            entries.append({
+                                "title": m.get("title"),
+                                "date": rdate,
+                                "day": HINDI_DAYS.get(dt.strftime("%A"), dt.strftime("%A")),
+                                "pretty_date": dt.strftime("%d %B %Y"),
+                                "platform": plat,
+                                "lang": m.get("original_language", "IN").upper()
+                            })
+            except Exception:
+                pass
+    entries.sort(key=lambda x: x.get("date", "9999-99-99"))
+    return entries
+
+async def auto_delete_task(messages, delay: int):
+    await asyncio.sleep(delay)
+    for m in messages:
         try:
-            if not user_client.is_connected: await user_client.start()
-            async for msg in user_client.get_chat_history(Config.DB_CHANNEL_ID):
-                scanned += 1
-                if scanned % 100 == 0:
-                    try: await sts.edit_text(f"<b>⏳ ꜱᴄᴀɴɴᴇᴅ: <code>{scanned}</code> | ɴᴇᴡ ꜱᴀᴠᴇᴅ: <code>{saved}</code>...</b>")
-                    except Exception: pass
-                if msg.id in existing_ids: continue
-                if msg.document or msg.video or msg.text or msg.caption:
-                    clean_title, size_str = extract_movie_info(msg)
-                    if clean_title:
-                        meta = db_helper.parse_media_metadata(clean_title)
-                        entry = {"title": clean_title, "msg_id": msg.id, "size": size_str}
-                        entry.update(meta)
-                        db["movies"].append(entry)
-                        existing_ids.add(msg.id)
-                        saved += 1
-        except Exception as e:
-            return await sts.edit_text(f"<b>❌ ꜱᴄᴀɴ ᴇʀʀᴏʀ:</b> <code>{e}</code>")
-        db_helper.save_db(db)
-        return await sts.edit_text(f"<b>✅ ᴄʜᴀɴɴᴇʟ ꜱᴄᴀɴ ᴄᴏᴍᴘʟᴇᴛᴇ!\n\n🔍 ꜱᴄᴀɴɴᴇᴅ: <code>{scanned}</code>\n🆕 ɴᴇᴡ ꜱᴀᴠᴇᴅ: <code>{saved}</code>\n🎬 ᴛᴏᴛᴀʟ: <code>{len(db['movies'])}</code></b>")
+            await m.delete()
+        except Exception:
+            pass
 
-    if message.reply_to_message and message.reply_to_message.forward_from_chat:
-        f_chat, f_msg_id = message.reply_to_message.forward_from_chat, message.reply_to_message.forward_from_message_id
-        if f_chat.id != Config.DB_CHANNEL_ID:
-            return await message.reply_text("<b>❌ ᴄʜᴀɴɴᴇʟ ɪᴅ ᴍɪꜱᴍᴀᴛᴄʜ!</b>")
-        if f_msg_id in existing_ids:
-            return await message.reply_text("<b>ℹ️ ʏᴇʜ ᴍᴏᴠɪᴇ ᴘᴇʜʟᴇ ꜱᴇ ꜱᴀᴠᴇ ʜᴀɪ!</b>")
-        clean_title, size_str = extract_movie_info(message.reply_to_message)
-        if clean_title:
-            db_helper.add_movie_entry({"title": clean_title, "msg_id": f_msg_id, "size": size_str})
-            return await message.reply_text(f"<b>✅ ꜱᴀᴠᴇᴅ:</b> <code>{clean_title}</code>")
-    await message.reply_text("<b>📥 ᴘᴜʀᴀɴɪ ꜰɪʟᴇꜱ ᴋᴏ ꜱᴇʟᴇᴄᴛ ᴋᴀʀᴋᴇ ᴜꜱɪ ᴄʜᴀɴɴᴇʟ ᴍᴇɪɴ ꜰᴏʀᴡᴀʀᴅ ᴋᴀʀᴇɪɴ ʏᴀ <code>SESSION_STRING</code> ᴀᴅᴅ ᴋᴀʀᴋᴇ <code>/index</code> ʙʜᴇᴊᴇɪɴ!</b>")
+# --- STARTUP & BACKGROUND EXPIRY WORKER ---
+async def expiry_watcher():
+    while True:
+        await asyncio.sleep(3600)
+        now = int(time.time())
+        changed = False
+        for uid, info in list(db.data["vip"].items()):
+            if not isinstance(info, dict):
+                continue
+            exp = info.get("expiry", 0)
+            if 0 < (exp - now) <= 86400 and not info.get("reminded"):
+                info["reminded"] = True
+                changed = True
+                try:
+                    await app.send_message(
+                        int(uid),
+                        f"⏳ **VIP Expiry Alert!**\nAapka VIP Plan kal ({format_ist(exp)}) khatam ho raha hai. Renew karne ke liye /vip bhejein!"
+                    )
+                    await send_log(app, f"⚠️ **VIP Expiring Soon:** User `{uid}` | Expiry: {format_ist(exp)}")
+                except Exception:
+                    pass
+            elif exp <= now:
+                del db.data["vip"][uid]
+                changed = True
+                await send_log(app, f"❌ **VIP Expired:** User `{uid}` | Ended at {format_ist(now)}")
+        if changed:
+            db.save()
 
-def get_settings_markup():
-    s = db_helper.get_settings()
+async def startup_tasks():
+    await asyncio.sleep(3)
+    if Config.BASE_URL:
+        await start_web_server(app)
+    now_str = format_ist(int(time.time()))
+    summary = (
+        f"🚀 **MovieFilterPro v3.0 Online!**\n"
+        f"• **Time:** {now_str}\n"
+        f"• **Total Files:** {len(db.data['files'])} | **Users:** {len(db.data['users'])}\n"
+        f"• **Status:** All Systems Active ⚡"
+    )
+    await send_log(app, summary)
+
+    if db.data["settings"].get("startup_user_notify", True):
+        users = [int(u) for u in db.data["users"].keys() if int(u) not in db.data.get("banned", [])]
+        for uid in users:
+            try:
+                await app.send_message(
+                    uid,
+                    "⚡ **Bot Online & Updated!**\nAb aap nayi movies, web series, `/upcoming` releases aur `/tv` dekh sakte hain. Movie ka naam likh kar bhejein! 🎬"
+                )
+                await asyncio.sleep(0.05)
+            except FloodWait as fw:
+                await asyncio.sleep(fw.value)
+            except Exception:
+                pass
+
+# --- UNAUTHORIZED GROUP / CHANNEL PROTECTION ---
+@app.on_message(filters.new_chat_members)
+async def protect_new_group(client, message):
+    me = await client.get_me()
+    for member in message.new_chat_members:
+        if member.id == me.id:
+            chat_id = message.chat.id
+            adder = message.from_user
+            if adder and adder.id == Config.ADMIN_ID:
+                if chat_id not in db.data["allowed_chats"]:
+                    db.data["allowed_chats"].append(chat_id)
+                    db.save()
+                return await message.reply_text("✅ **Admin Approved Group!** Bot yahan active hai.")
+            if chat_id not in db.data.get("allowed_chats", []):
+                await message.reply_text(
+                    f"⚠️ **Unauthorized Group / Channel!**\n"
+                    f"Is bot ko kisi bhi Group ya Channel mein use karne ke liye Admin ki permission zaroori hai.\n"
+                    f"💬 **Contact Admin:** {Config.SUPPORT_USER}"
+                )
+                await send_log(
+                    client,
+                    f"🚨 **Unauthorized Group Add Blocked!**\n"
+                    f"• **Chat:** {message.chat.title} (`{chat_id}`)\n"
+                    f"• **Added By:** {adder.mention if adder else 'Unknown'} (`{adder.id if adder else 'N/A'}`)\n"
+                    f"Approve karne ke liye: `/allowchat {chat_id}`"
+                )
+                await asyncio.sleep(2)
+                await client.leave_chat(chat_id)
+
+# --- DB CHANNEL AUTO-INDEX + AUTO-POST ---
+@app.on_message(filters.chat(db.data.get("db_channels", [Config.DB_CHANNEL_ID])) & (filters.video | filters.document))
+async def auto_index_db(client, message):
+    media = message.video or message.document
+    if not media:
+        return
+    added = db.add_file(message.id, media.file_name, media.file_size, message.caption or "", message.chat.id)
+    if not added:
+        return
+    clean_title = db.data["files"][-1]["name"]
+    await send_log(client, f"📥 **New File Indexed:** `{clean_title}` ({format_size(media.file_size)}) | Total: **{len(db.data['files'])}**")
+
+    # Trigger User Reminders
+    for q_key, uid_list in list(db.data.get("reminders", {}).items()):
+        if q_key in clean_title.lower():
+            for uid in uid_list:
+                try:
+                    await client.send_message(uid, f"🔔 **Reminder Alert!** Aapki requested/upcoming movie **`{clean_title}`** ab upload ho chuki hai! Naam likh kar download karein.")
+                except Exception:
+                    pass
+            del db.data["reminders"][q_key]
+            db.save()
+
+    # Auto-Backup every 50 files
+    if len(db.data["files"]) % 50 == 0:
+        try:
+            await client.send_document(
+                Config.LOG_CHANNEL_ID or Config.ADMIN_ID,
+                "database.json",
+                caption=f"💾 **Auto-Backup ({len(db.data['files'])} Files)**"
+            )
+        except Exception:
+            pass
+
+    # Optional Auto-Post to Public Channel
+    if db.data["settings"].get("auto_post_channel"):
+        ch = db.data["settings"].get("result_channel", Config.FORCE_CHANNEL)
+        if ch:
+            me = await client.get_me()
+            deep = f"https://t.me/{me.username}?start=file_{message.id}"
+            btn = InlineKeyboardMarkup([[InlineKeyboardButton("📥 Download / Watch Now", url=deep)]])
+            try:
+                await client.send_message(
+                    f"@{str(ch).replace('@', '')}",
+                    f"🎬 **New Upload:** `{clean_title}`\n📦 **Size:** {format_size(media.file_size)}\n\n{db.data['settings']['watermark']}",
+                    reply_markup=btn
+                )
+            except Exception:
+                pass
+
+# --- DEDICATED ADMIN PANEL (/admin & /settings) ---
+def build_admin_panel():
+    s = db.data["settings"]
+    maint = "🔴 Maintenance: ON" if s.get("maintenance") else "🟢 Maintenance: OFF"
+    rmode = f"📍 Result: {s.get('result_mode', 'dm').upper()}"
+    prot = "🔒 Forward Lock: ON" if s.get("protect_content") else "🔓 Forward Lock: OFF"
+    boot = "🚀 Startup Alert: ON" if s.get("startup_user_notify") else "🔕 Startup Alert: OFF"
+    trial = "🎁 1st File Free: ON" if s.get("first_file_free") else "❌ 1st File Free: OFF"
+    apost = "📢 Auto-Post: ON" if s.get("auto_post_channel") else "📴 Auto-Post: OFF"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"🎬 ɪᴍᴅʙ ᴘᴏꜱᴛᴇʀ & ɪɴꜰᴏ: {'✅ ON' if s.get('imdb', True) else '❌ OFF'}", callback_data="toggle_imdb")],
-        [InlineKeyboardButton(f"📋 ʀᴇꜱᴜʟᴛ ꜱᴛʏʟᴇ: {'🔘 BUTTONS' if s.get('result_mode', 'button') == 'button' else '📝 TEXT LINKS'}", callback_data="toggle_mode")],
-        [InlineKeyboardButton(f"💧 ᴡᴀᴛᴇʀᴍᴀʀᴋ: {'✅ ON' if s.get('watermark') else '❌ OFF'}", callback_data="toggle_wm")],
-        [InlineKeyboardButton("❌ ᴄʟᴏꜱᴇ", callback_data="close_msg")]
+        [InlineKeyboardButton(maint, callback_data="adm_tog_maint"),
+         InlineKeyboardButton(rmode, callback_data="adm_cycle_rmode")],
+        [InlineKeyboardButton(prot, callback_data="adm_tog_prot"),
+         InlineKeyboardButton(boot, callback_data="adm_tog_boot")],
+        [InlineKeyboardButton(trial, callback_data="adm_tog_trial"),
+         InlineKeyboardButton(apost, callback_data="adm_tog_apost")],
+        [InlineKeyboardButton("🎨 Font Studio (/fonts)", callback_data="adm_fonts_menu"),
+         InlineKeyboardButton("📊 Live Bot Stats", callback_data="adm_stats")],
+        [InlineKeyboardButton("🧹 Clean Duplicates", callback_data="adm_cleandb"),
+         InlineKeyboardButton("💾 Backup DB Now", callback_data="adm_backup")],
+        [InlineKeyboardButton("📖 Admin Commands Help", callback_data="adm_cmds"),
+         InlineKeyboardButton("❌ Close Panel", callback_data="close_msg")]
     ])
 
-@app.on_message(filters.command(["settings", "setting", "admin"]) & filters.user(Config.ADMIN_ID))
-async def settings_cmd(client, message):
-    s = db_helper.get_settings()
-    await message.reply_text(f"<b>⚙️ ʙᴏᴛ ᴄᴏɴᴛʀᴏʟ ᴘᴀɴᴇʟ\n\n💧 ᴡᴀᴛᴇʀᴍᴀʀᴋ:</b> <code>{s.get('watermark', 'None')}</code>\n<i>(<code>/setwatermark Text</code> ꜱᴇ ʙᴀᴅʟᴇɪɴ)</i>", reply_markup=get_settings_markup())
+@app.on_message(filters.command(["admin", "settings", "setting"]) & filters.user(Config.ADMIN_ID))
+async def admin_panel_cmd(client, message):
+    await message.reply_text(
+        f"🛠️ **MovieFilterPro v3.0 — Admin Control Panel**\n\n"
+        f"• **Watermark:** `{db.data['settings']['watermark']}`\n"
+        f"• **Result Channel:** `@{db.data['settings']['result_channel']}`\n"
+        f"• **Approved Chats:** `{len(db.data['allowed_chats'])}`",
+        reply_markup=build_admin_panel()
+    )
 
-@app.on_message(filters.command("setwatermark") & filters.user(Config.ADMIN_ID))
-async def set_wm_cmd(client, message):
-    if len(message.command) < 2: return await message.reply_text("<b>ᴜꜱᴇ:</b> <code>/setwatermark 📢 @southhindimovie476</code>")
-    wm = message.text.split(" ", 1)[1].strip()
-    db_helper.update_setting("watermark", wm)
-    await message.reply_text(f"<b>✅ ᴡᴀᴛᴇʀᴍᴀʀᴋ ᴜᴘᴅᴀᴛᴇᴅ:</b> <code>{wm}</code>")
+# --- FONT STUDIO (/fonts) ---
+def build_fonts_menu():
+    f = db.data["settings"]["fonts"]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🌐 Apply Font to ALL Sections", callback_data="fsec_all")],
+        [InlineKeyboardButton(f"👋 Welcome: {f['welcome']}", callback_data="fsec_welcome")],
+        [InlineKeyboardButton(f"💎 VIP Plans: {f['vip']}", callback_data="fsec_vip")],
+        [InlineKeyboardButton(f"📅 Upcoming: {f['upcoming']}", callback_data="fsec_upcoming")],
+        [InlineKeyboardButton(f"🎬 Search/Caption: {f['search']}", callback_data="fsec_search")],
+        [InlineKeyboardButton(f"📖 Help/About: {f['help']}", callback_data="fsec_help")],
+        [InlineKeyboardButton("🔙 Back to Admin Panel", callback_data="adm_home")]
+    ])
 
-@app.on_message(filters.command("start") & filters.private)
-async def start_handler(client, message):
-    user_id = message.from_user.id
-    db_helper.add_user(user_id)
-    if not await is_subscribed(client, user_id):
-        f_link = await get_force_link(client)
-        buttons = [[InlineKeyboardButton("📢 ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=f_link)]] if f_link else []
-        buttons.append([InlineKeyboardButton("🔄 ᴛʀʏ ᴀɢᴀɪɴ", url=f"https://t.me/{client.me.username}?start=check")])
-        return await message.reply_text(script.FORCE_SUB_TXT, reply_markup=InlineKeyboardMarkup(buttons))
+@app.on_message(filters.command("fonts") & filters.user(Config.ADMIN_ID))
+async def fonts_cmd(client, message):
+    await message.reply_text(
+        "🎨 **Font Studio — Global & Individual Font Control**\n\n"
+        "Chunein ki aap **sabhi messages ka ek saath** font badalna chahte hain ya **alag-alag section** ka:",
+        reply_markup=build_fonts_menu()
+    )
 
-    if len(message.command) > 1:
-        payload = message.command[1]
-        if payload == f"verify_{user_id}":
-            db_helper.set_verified(user_id)
-            return await message.reply_text(script.VERIFIED_SUCCESS_TXT.format(Config.VERIFY_HOURS))
-        if payload.startswith("get_"):
-            try: index = int(payload.split("_")[1])
-            except ValueError: return
-            if not db_helper.is_verified(user_id):
-                short_link = await get_short_link(f"https://t.me/{client.me.username}?start=verify_{user_id}")
-                btn = InlineKeyboardMarkup([[InlineKeyboardButton("🔓 ᴠᴇʀɪꜰʏ ɴᴏᴡ (ꜰʀᴇᴇ)", url=short_link)], [InlineKeyboardButton("💎 ʙᴜʏ ᴠɪᴘ (ɴᴏ ᴀᴅꜱ)", callback_data="vip_menu")]])
-                return await message.reply_text(script.VERIFY_TXT.format(Config.VERIFY_HOURS), reply_markup=btn)
-            data = db_helper.load_db()
-            wm = db_helper.get_settings().get("watermark", "")
-            if 0 <= index < len(data["movies"]):
-                movie = data["movies"][index]
-                caption_text = f"<b>🎬 {movie['title']}</b>\n"
-                if movie.get("is_series"): caption_text += f"📺 <b>Season:</b> {movie.get('season') or 'All'} | <b>Episode:</b> {movie.get('episode') or 'Full'}\n"
-                caption_text += f"💿 <b>Quality:</b> {movie.get('quality', 'HD')} | 🗣️ <b>Language:</b> {movie.get('language', 'Hindi')}\n"
-                if wm: caption_text += f"\n<b>{wm}</b>"
-                sent_msg = await client.copy_message(user_id, Config.DB_CHANNEL_ID, movie["msg_id"], caption=caption_text) if "msg_id" in movie else await message.reply_text(f"{caption_text}\n\n🔗 <b>ʟɪɴᴋ:</b> {movie['url']}")
-                if sent_msg and Config.AUTO_DELETE_SECONDS > 0:
-                    warn_msg = await message.reply_text(script.AUTO_DEL_TXT.format(Config.AUTO_DELETE_SECONDS // 60))
-                    asyncio.create_task(auto_delete_task([sent_msg, warn_msg], Config.AUTO_DELETE_SECONDS))
-                return
-
-    f_link = await get_force_link(client)
-    top_row = [InlineKeyboardButton("💎 ᴠɪᴘ ᴘʟᴀɴꜱ", callback_data="vip_menu")]
-    if f_link: top_row.insert(0, InlineKeyboardButton("📢 ᴜᴘᴅᴀᴛᴇꜱ", url=f_link))
-    await message.reply_text(script.START_TXT.format(message.from_user.mention), reply_markup=InlineKeyboardMarkup([top_row, [InlineKeyboardButton("📚 ʜᴇʟᴘ", callback_data="help_menu"), InlineKeyboardButton("🤖 ᴀʙᴏᴜᴛ", callback_data="about_menu")]]))
-
-def build_search_response(bot_username: str, query: str, results: list, season=None, quality=None):
-    mode = db_helper.get_settings().get("result_mode", "button")
-    all_matches = db_helper.search_movies_db(query)
-    seasons = sorted({m.get("season") for _, m in all_matches if m.get("season")})
-    qualities = sorted({m.get("quality") for _, m in all_matches if m.get("quality")})
-    filter_buttons = []
-    if seasons: filter_buttons.append([InlineKeyboardButton(f"{'✅ ' if season == s else ''}{s}", callback_data=f"flt_s_{s}") for s in seasons[:5]])
-    if len(qualities) > 1: filter_buttons.append([InlineKeyboardButton(f"{'✅ ' if quality == q else ''}{q}", callback_data=f"flt_q_{q}") for q in qualities[:4]])
-    if season or quality: filter_buttons.append([InlineKeyboardButton("🔄 ʀᴇꜱᴇᴛ ꜰɪʟᴛᴇʀꜱ", callback_data="flt_reset")])
-    header = f"<b>🎬 ʀᴇꜱᴜʟᴛꜱ ꜰᴏʀ: <code>{query}</code> (ꜰᴏᴜɴᴅ: {len(results)})</b>\n"
-    if mode == "text":
-        lines = [header]
-        for idx, m in results[:12]:
-            link = f"https://t.me/{bot_username}?start=get_{idx}"
-            meta_tag = f"[{m.get('season', '')} {m.get('episode', '')} • {m.get('quality', 'HD')} • {m.get('language', '')}]".replace("  ", " ").strip()
-            lines.append(f"🎬 <a href='{link}'><b>{m['title'][:45]}</b></a>\n   └ <code>{meta_tag}</code> • 📦 <b>{m.get('size', 'FILE')}</b>")
-        return "\n\n".join(lines), InlineKeyboardMarkup(filter_buttons) if filter_buttons else None
-    btn_rows = list(filter_buttons)
-    for idx, m in results[:10]:
-        s_ep = f"{m.get('season') or ''}{m.get('episode') or ''}"
-        tag = f"{s_ep} • {m.get('quality', 'HD')}" if s_ep else f"{m.get('quality', 'HD')} • {m.get('size', 'FILE')}"
-        btn_rows.append([InlineKeyboardButton(f"📁 [{tag}] {m['title'][:32]}", url=f"https://t.me/{bot_username}?start=get_{idx}")])
-    return header, InlineKeyboardMarkup(btn_rows)
-
-@app.on_message(filters.photo & filters.private)
-async def payment_screenshot_handler(client, message):
-    user_id = message.from_user.id
-    if user_id == Config.ADMIN_ID: return
-    plan_info = PAYMENT_WAIT.pop(user_id, {"plan": "VIP Plan", "amount": "?"})
-    admin_caption = f"<b>💳 ɴᴇᴡ ᴠɪᴘ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ!</b>\n\n👤 <b>ᴜꜱᴇʀ:</b> {message.from_user.mention} (<code>{user_id}</code>)\n📦 <b>ᴘʟᴀɴ:</b> {plan_info['plan']} (₹{plan_info['amount']})"
-    admin_btns = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve 1M", callback_data=f"apv_{user_id}_1M"), InlineKeyboardButton("✅ Approve 3M", callback_data=f"apv_{user_id}_3M"), InlineKeyboardButton("✅ Lifetime", callback_data=f"apv_{user_id}_LT")], [InlineKeyboardButton("❌ Reject", callback_data=f"rej_{user_id}")]])
-    await client.send_photo(Config.ADMIN_ID, message.photo.file_id, caption=admin_caption, reply_markup=admin_btns)
-    await message.reply_text("<b>✅ ᴀᴀᴘᴋᴀ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ ᴀᴅᴍɪɴ ᴋᴏ ʙʜᴇᴊ ᴅɪʏᴀ ɢᴀʏᴀ ʜᴀɪ!</b>")
-
-@app.on_callback_query()
-async def callback_handler(client, query):
-    data, user_id = query.data, query.from_user.id
-    if data == "vip_menu":
-        btn = InlineKeyboardMarkup([[InlineKeyboardButton("🥉 1 ᴍᴏɴᴛʜ — ₹49/-", callback_data="qr_49_1_Month")], [InlineKeyboardButton("🥈 3 ᴍᴏɴᴛʜꜱ — ₹119/-", callback_data="qr_119_3_Months")], [InlineKeyboardButton("🥇 ʟɪꜰᴇᴛɪᴍᴇ — ₹299/-", callback_data="qr_299_Lifetime")], [InlineKeyboardButton("🔙 ʙᴀᴄᴋ", callback_data="home_menu")]])
-        await query.message.edit_text(script.VIP_TXT, reply_markup=btn)
-    elif data.startswith("qr_"):
-        _, amt, plan = data.split("_", 2)
-        plan_clean = plan.replace("_", " ")
-        PAYMENT_WAIT[user_id] = {"plan": plan_clean, "amount": amt}
-        btn = InlineKeyboardMarkup([[InlineKeyboardButton("📸 ꜱᴇɴᴅ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ", callback_data="ask_ss")], [InlineKeyboardButton("🔄 ᴄʜᴀɴɢᴇ ᴘʟᴀɴ", callback_data="vip_menu")]])
-        await query.message.reply_photo(photo=generate_upi_qr(int(amt), f"VIP {plan_clean}"), caption=script.QR_PAY_TXT.format(amt, plan_clean, Config.UPI_ID, user_id), reply_markup=btn)
-        await query.answer(f"₹{amt} QR Generated!")
-    elif data == "ask_ss":
-        await query.message.reply_text("<b>📸 ᴋʀɪᴘʏᴀ ᴀᴘɴᴀ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ ᴀʙʜɪ ɪꜱɪ ᴄʜᴀᴛ ᴍᴇɪɴ ʙʜᴇᴊᴇɪɴ!</b>")
-        await query.answer()
-    elif data.startswith("apv_") and user_id == Config.ADMIN_ID:
-        _, target_id, plan_code = data.split("_")
-        target_id = int(target_id)
-        db = db_helper.load_db()
-        if target_id not in db["vip"]:
-            db["vip"].append(target_id)
-            db_helper.save_db(db)
-        await query.message.edit_caption(f"{query.message.caption}\n\n<b>✅ APPROVED ({plan_code}) BY ADMIN!</b>")
-        try: await client.send_message(target_id, f"<b>🎉 ᴀᴀᴘᴋᴀ ᴠɪᴘ ᴘʟᴀɴ ({plan_code}) ᴀᴄᴛɪᴠᴀᴛᴇ ᴋᴀʀ ᴅɪʏᴀ ɢᴀʏᴀ ʜᴀɪ!</b>")
-        except Exception: pass
-    elif data.startswith("rej_") and user_id == Config.ADMIN_ID:
-        target_id = int(data.split("_")[1])
-        await query.message.edit_caption(f"{query.message.caption}\n\n<b>❌ REJECTED BY ADMIN.</b>")
-        try: await client.send_message(target_id, "<b>❌ ᴀᴀᴘᴋᴀ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ ʀᴇᴊᴇᴄᴛ ʜᴏ ɢᴀʏᴀ ʜᴀɪ.</b>")
-        except Exception: pass
-    elif data.startswith("flt_"):
-        state = SEARCH_CACHE.get(user_id)
-        if not state: return await query.answer("Search expired!", show_alert=True)
-        if data == "flt_reset": state["season"], state["quality"] = None, None
-        elif data.startswith("flt_s_"):
-            val = data.split("_", 2)[2]
-            state["season"] = None if state.get("season") == val else val
-        elif data.startswith("flt_q_"):
-            val = data.split("_", 2)[2]
-            state["quality"] = None if state.get("quality") == val else val
-        results = db_helper.search_movies_db(state["query"], state.get("season"), state.get("quality"))
-        text, markup = build_search_response(client.me.username, state["query"], results, state.get("season"), state.get("quality"))
-        await query.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
-    elif data == "toggle_imdb" and user_id == Config.ADMIN_ID:
-        db_helper.update_setting("imdb", not db_helper.get_settings().get("imdb", True))
-        await query.message.edit_reply_markup(get_settings_markup())
-    elif data == "toggle_mode" and user_id == Config.ADMIN_ID:
-        curr = db_helper.get_settings().get("result_mode", "button")
-        db_helper.update_setting("result_mode", "text" if curr == "button" else "button")
-        await query.message.edit_reply_markup(get_settings_markup())
-    elif data == "toggle_wm" and user_id == Config.ADMIN_ID:
-        curr = db_helper.get_settings().get("watermark", "")
-        db_helper.update_setting("watermark", "" if curr else Config.WATERMARK_TEXT)
-        await query.message.edit_reply_markup(get_settings_markup())
-    elif data == "close_msg": await query.message.delete()
-    elif data == "help_menu": await query.message.edit_text(script.HELP_TXT.format(Config.VERIFY_HOURS), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 ʙᴀᴄᴋ", callback_data="home_menu")]]))
-    elif data == "about_menu": await query.message.edit_text(script.ABOUT_TXT.format(client.me.mention), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 ʙᴀᴄᴋ", callback_data="home_menu")]]))
-    elif data == "home_menu":
-        f_link = await get_force_link(client)
-        top_row = [InlineKeyboardButton("💎 ᴠɪᴘ ᴘʟᴀɴꜱ", callback_data="vip_menu")]
-        if f_link: top_row.insert(0, InlineKeyboardButton("📢 ᴜᴘᴅᴀᴛᴇꜱ", url=f_link))
-        await query.message.edit_text(script.START_TXT.format(query.from_user.mention), reply_markup=InlineKeyboardMarkup([top_row, [InlineKeyboardButton("📚 ʜᴇʟᴘ", callback_data="help_menu"), InlineKeyboardButton("🤖 ᴀʙᴏᴜᴛ", callback_data="about_menu")]]))
-
-@app.on_message(filters.command("add") & filters.user(Config.ADMIN_ID))
-async def manual_add(client, message):
-    try:
-        title, link = [x.strip() for x in message.text.split(" ", 1)[1].split("|", 1)]
-        db_helper.add_movie_entry({"title": title, "url": link, "size": "LINK"})
-        await message.reply_text(f"<b>✅ ᴀᴅᴅᴇᴅ:</b> <code>{title}</code>")
-    except Exception: await message.reply_text("<b>ꜰᴏʀᴍᴀᴛ:</b> <code>/add Name | Link</code>")
-
+# --- ADMIN MANAGEMENT COMMANDS ---
 @app.on_message(filters.command("addvip") & filters.user(Config.ADMIN_ID))
-async def add_vip(client, message):
+async def addvip_cmd(client, message):
+    if len(message.command) < 3:
+        return await message.reply_text("Usage: `/addvip USER_ID DAYS`")
+    uid, days = int(message.command[1]), int(message.command[2])
+    info = db.add_vip(uid, days, source="Admin Manual")
+    log_msg = (
+        f"💎 **VIP Activated!**\n"
+        f"• **User ID:** `{uid}`\n"
+        f"• **Source:** Admin Added\n"
+        f"• **Juda (Start):** {format_ist(info['start'])}\n"
+        f"• **Duration:** {days} Days\n"
+        f"• **Kab Khatam Hoga:** {format_ist(info['expiry'])}"
+    )
+    await message.reply_text(log_msg)
+    await send_log(client, log_msg)
     try:
-        vip_id = int(message.text.split()[1])
-        data = db_helper.load_db()
-        if vip_id not in data["vip"]: data["vip"].append(vip_id); db_helper.save_db(data)
-        await message.reply_text(f"<b>💎 <code>{vip_id}</code> ɪꜱ ɴᴏᴡ ᴠɪᴘ!</b>")
-    except Exception: await message.reply_text("<b>ᴜꜱᴇ:</b> <code>/addvip 123456789</code>")
+        await client.send_message(uid, f"🎉 **VIP Activated!**\n• **Plan:** {days} Days\n• **Valid Till:** {format_ist(info['expiry'])}")
+    except Exception:
+        pass
 
 @app.on_message(filters.command("delvip") & filters.user(Config.ADMIN_ID))
-async def del_vip(client, message):
+async def delvip_cmd(client, message):
+    if len(message.command) < 2:
+        return await message.reply_text("Usage: `/delvip USER_ID`")
+    uid = int(message.command[1])
+    db.remove_vip(uid)
+    await message.reply_text(f"🗑️ User `{uid}` ka VIP hata diya gaya.")
+
+@app.on_message(filters.command("genkey") & filters.user(Config.ADMIN_ID))
+async def genkey_cmd(client, message):
+    days = int(message.command[1]) if len(message.command) > 1 else 7
+    uses = int(message.command[2]) if len(message.command) > 2 else 1
+    code = "VIP" + "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    db.data["redeem_keys"][code] = {"days": days, "uses": uses}
+    db.save()
+    await message.reply_text(f"🎟️ **Promo Code Created!**\n• **Code:** `{code}`\n• **VIP Days:** {days}\n• **Max Users:** {uses}\n\nUser command: `/redeem {code}`")
+
+@app.on_message(filters.command("allowchat") & filters.user(Config.ADMIN_ID))
+async def allowchat_cmd(client, message):
+    cid = int(message.command[1]) if len(message.command) > 1 else message.chat.id
+    if cid not in db.data["allowed_chats"]:
+        db.data["allowed_chats"].append(cid)
+        db.save()
+    await message.reply_text(f"✅ Chat `{cid}` ab Approved Whitelist mein hai!")
+
+@app.on_message(filters.command("removechat") & filters.user(Config.ADMIN_ID))
+async def removechat_cmd(client, message):
+    if len(message.command) < 2:
+        return await message.reply_text("Usage: `/removechat CHAT_ID`")
+    cid = int(message.command[1])
+    if cid in db.data["allowed_chats"]:
+        db.data["allowed_chats"].remove(cid)
+        db.save()
     try:
-        vip_id = int(message.text.split()[1])
-        data = db_helper.load_db()
-        if vip_id in data["vip"]: data["vip"].remove(vip_id); db_helper.save_db(data)
-        await message.reply_text(f"<b>🚫 ᴠɪᴘ ʀᴇᴍᴏᴠᴇᴅ: <code>{vip_id}</code></b>")
-    except Exception: await message.reply_text("<b>ᴜꜱᴇ:</b> <code>/delvip 123456789</code>")
+        await client.leave_chat(cid)
+    except Exception:
+        pass
+    await message.reply_text(f"🚫 Chat `{cid}` ko whitelist se hata kar bot leave kar diya gaya.")
 
-@app.on_message(filters.command("stats") & filters.user(Config.ADMIN_ID))
-async def stats_cmd(client, message):
-    data = db_helper.load_db()
-    await message.reply_text(f"<b>📊 ꜱᴛᴀᴛꜱ\n🎬 ᴍᴏᴠɪᴇꜱ: <code>{len(data['movies'])}</code>\n👥 ᴜꜱᴇʀꜱ: <code>{len(data['users'])}</code>\n💎 ᴠɪᴘ: <code>{len(data['vip'])}</code></b>")
+@app.on_message(filters.command("addupcoming") & filters.user(Config.ADMIN_ID))
+async def addupcoming_cmd(client, message):
+    # Format: /addupcoming Title | YYYY-MM-DD | Platform | Language
+    raw = message.text.split(" ", 1)[1] if len(message.command) > 1 else ""
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 3:
+        return await message.reply_text("Usage:\n`/addupcoming Pushpa 2 | 2026-12-25 | Netflix | Hindi`")
+    title, rdate, plat = parts[0], parts[1], parts[2]
+    lang = parts[3] if len(parts) > 3 else "Hindi"
+    dt = datetime.strptime(rdate, "%Y-%m-%d")
+    db.data["upcoming"].append({
+        "title": title,
+        "date": rdate,
+        "day": HINDI_DAYS.get(dt.strftime("%A"), dt.strftime("%A")),
+        "pretty_date": dt.strftime("%d %B %Y"),
+        "platform": plat,
+        "lang": lang
+    })
+    db.save()
+    await message.reply_text(f"✅ Upcoming List mein joda gaya: **{title}** ({dt.strftime('%d %B %Y')}, {plat})")
 
-@app.on_message(filters.command("backup") & filters.user(Config.ADMIN_ID))
-async def backup_cmd(client, message):
-    if os.path.exists(db_helper.DB_FILE): await message.reply_document(db_helper.DB_FILE, caption="<b>📦 ᴅᴀᴛᴀʙᴀꜱᴇ ʙᴀᴄᴋᴜᴘ</b>")
+@app.on_message(filters.command("addtv") & filters.user(Config.ADMIN_ID))
+async def addtv_cmd(client, message):
+    raw = message.text.split(" ", 1)[1] if len(message.command) > 1 else ""
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 3:
+        return await message.reply_text("Usage:\n`/addtv Sports | Star Sports Hindi | https://stream.m3u8`")
+    db.data["live_tv"].append({"category": parts[0], "name": parts[1], "url": parts[2]})
+    db.save()
+    await message.reply_text(f"📺 Live TV Channel Added: **{parts[1]}** ({parts[0]})")
+
+@app.on_message(filters.command("adddb") & filters.user(Config.ADMIN_ID))
+async def adddb_cmd(client, message):
+    if len(message.command) < 2:
+        return await message.reply_text("Usage: `/adddb -100xxxxxxxxxx`")
+    cid = int(message.command[1])
+    if cid not in db.data["db_channels"]:
+        db.data["db_channels"].append(cid)
+        db.save()
+    await message.reply_text(f"✅ Multi-DB Channel Added: `{cid}`")
+
+@app.on_message(filters.command("addfsub") & filters.user(Config.ADMIN_ID))
+async def addfsub_cmd(client, message):
+    if len(message.command) < 2:
+        return await message.reply_text("Usage: `/addfsub @channelusername`")
+    ch = message.command[1].replace("@", "")
+    if ch not in db.data["fsub_channels"]:
+        db.data["fsub_channels"].append(ch)
+        db.save()
+    await message.reply_text(f"✅ Force-Sub Channel Added: `@{ch}`")
 
 @app.on_message(filters.command("broadcast") & filters.user(Config.ADMIN_ID))
 async def broadcast_cmd(client, message):
-    if not message.reply_to_message: return await message.reply_text("<b>⚠️ ʀᴇᴘʟʏ ᴡɪᴛʜ /broadcast</b>")
-    users = list(db_helper.load_db()["users"].keys())
-    sent = 0
+    if not message.reply_to_message:
+        return await message.reply_text("Kisi message ko reply karke `/broadcast all` ya `/broadcast free` ya `/broadcast vip` likhein.")
+    target = message.command[1].lower() if len(message.command) > 1 else "all"
+    users = []
+    for uid_str in db.data["users"].keys():
+        uid = int(uid_str)
+        if uid in db.data.get("banned", []):
+            continue
+        if target == "vip" and not db.is_vip(uid):
+            continue
+        if target == "free" and db.is_vip(uid):
+            continue
+        users.append(uid)
+
+    status = await message.reply_text(f"📢 Broadcasting ({target.upper()}) to **{len(users)}** users...")
+    sent, failed = 0, 0
     for uid in users:
-        try: await message.reply_to_message.copy(int(uid)); sent += 1; await asyncio.sleep(0.05)
-        except Exception: pass
-    await message.reply_text(f"<b>✅ ꜱᴇɴᴛ ᴛᴏ <code>{sent}</code> ᴜꜱᴇʀꜱ!</b>")
+        try:
+            await message.reply_to_message.copy(uid)
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            failed += 1
+    await status.edit_text(f"✅ **Broadcast Complete ({target.upper()})!**\n• Sent: **{sent}**\n• Failed/Blocked: **{failed}**")
 
-@app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "index", "Index", "settings", "setting", "admin", "setwatermark", "add", "addvip", "delvip", "stats", "backup", "broadcast"]))
-async def movie_filter(client, message):
-    if not message.from_user or message.text.startswith("/"): return
-    user_id = message.from_user.id
-    if message.chat.type == enums.ChatType.PRIVATE and not await is_subscribed(client, user_id):
-        f_link = await get_force_link(client)
-        return await message.reply_text(script.FORCE_SUB_TXT, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📢 ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=f_link)]]) if f_link else None)
-    query = message.text.strip()
-    if len(query) < 2: return
-    results = db_helper.search_movies_db(query)
-    if not results:
-        if message.chat.type == enums.ChatType.PRIVATE:
-            await message.reply_text(f"<b>❌ ɴᴏ ʀᴇꜱᴜʟᴛꜱ ꜰᴏᴜɴᴅ ꜰᴏʀ <code>{query}</code></b>")
+@app.on_message(filters.command("index") & filters.user(Config.ADMIN_ID))
+async def index_cmd(client, message):
+    if not Config.SESSION_STRING:
+        return await message.reply_text("⚠️ `SESSION_STRING` set nahi hai. DB channel mein files forward karein—bot auto-save kar lega!")
+    status = await message.reply_text("⏳ **Multi-DB Indexing Shuru...**")
+    added = 0
+    user_app = Client("IdxSess", api_id=Config.API_ID, api_hash=Config.API_HASH, session_string=Config.SESSION_STRING, in_memory=True)
+    await user_app.start()
+    for ch in db.data["db_channels"]:
+        try:
+            async for msg in user_app.get_chat_history(ch):
+                media = msg.video or msg.document
+                if media and db.add_file(msg.id, media.file_name, media.file_size, msg.caption or "", ch):
+                    added += 1
+        except Exception as e:
+            await message.reply_text(f"Channel `{ch}` error: `{e}`")
+    await user_app.stop()
+    await status.edit_text(f"✅ **Indexing Complete!** Newly Added: **{added}** | Total DB: **{len(db.data['files'])}**")
+
+@app.on_message(filters.command("genlink") & filters.user(Config.ADMIN_ID))
+async def genlink_cmd(client, message):
+    if not message.reply_to_message or not (message.reply_to_message.video or message.reply_to_message.document):
+        return await message.reply_text("Kisi video/document ko reply karke `/genlink` bhejein.")
+    media = message.reply_to_message.video or message.reply_to_message.document
+    fwd = await message.reply_to_message.copy(Config.DB_CHANNEL_ID)
+    db.add_file(fwd.id, media.file_name, media.file_size, message.reply_to_message.caption or "", Config.DB_CHANNEL_ID)
+    me = await client.get_me()
+    tg_link = f"https://t.me/{me.username}?start=file_{fwd.id}"
+    dl_url, watch_url = build_links(fwd.id)
+    txt = f"🔗 **Generated Links:**\n\n• **Telegram Bot Link:** `{tg_link}`"
+    if dl_url:
+        txt += f"\n• **Direct Download:** {dl_url}\n• **Online Stream:** {watch_url}"
+    await message.reply_text(txt, disable_web_page_preview=True)
+
+# --- USER COMMANDS ---
+@app.on_message(filters.command("start") & filters.private)
+async def start_cmd(client, message):
+    user = message.from_user
+    uid = user.id
+    if uid in db.data.get("banned", []):
         return
-    SEARCH_CACHE[user_id] = {"query": query, "season": None, "quality": None}
-    text, markup = build_search_response(client.me.username, query, results)
-    sent_msgs = []
-    if db_helper.get_settings().get("imdb", True):
-        imdb = await fetch_imdb_info(query)
-        if imdb and imdb.get("poster"):
-            cap = f"<b>🎥 <a href='{imdb['imdb_url']}'>{imdb['title']} ({imdb['year']})</a></b>\n📌 <b>ᴛʏᴘᴇ:</b> {imdb['type']}\n🎭 <b>ᴄᴀꜱᴛ:</b> <i>{imdb['stars']}</i>\n\n{text}"
-            try: sent_msgs.append(await message.reply_photo(photo=imdb["poster"], caption=cap[:1024], reply_markup=markup))
-            except Exception: sent_msgs.append(await message.reply_text(text, reply_markup=markup, disable_web_page_preview=True))
-        else: sent_msgs.append(await message.reply_text(text, reply_markup=markup, disable_web_page_preview=True))
-    else: sent_msgs.append(await message.reply_text(text, reply_markup=markup, disable_web_page_preview=True))
-    if Config.AUTO_DELETE_SECONDS > 0 and sent_msgs: asyncio.create_task(auto_delete_task(sent_msgs, Config.AUTO_DELETE_SECONDS))
+    is_new = db.add_user(uid)
+    me = await client.get_me()
 
-print("🚀 MovieFilterPro v2.1 Started Successfully!")
-app.run()
+    if is_new:
+        await send_log(client, f"🆕 **New User Joined:** {user.mention} (`{uid}`) | {format_ist(int(time.time()))}")
+
+    if db.data["settings"].get("maintenance") and uid != Config.ADMIN_ID:
+        return await message.reply_text(f_txt(Script.MAINTENANCE_TXT.format(force_link=Config.FORCE_LINK), "help"))
+
+    if len(message.command) > 1:
+        param = message.command[1]
+
+        # Referral Tracking
+        if param.startswith("ref_") and is_new:
+            ref_id = param.split("_", 1)[1]
+            if ref_id.isdigit() and int(ref_id) != uid:
+                db.data["referrals"][ref_id] = db.data["referrals"].get(ref_id, 0) + 1
+                count = db.data["referrals"][ref_id]
+                target = db.data["settings"].get("ref_target", 5)
+                if count % target == 0:
+                    rdays = db.data["settings"].get("ref_reward_days", 3)
+                    info = db.add_vip(int(ref_id), rdays, source="Refer & Earn")
+                    await send_log(client, f"🎁 **Referral VIP Unlocked!** User `{ref_id}` | +{rdays} Days | Expiry: {format_ist(info['expiry'])}")
+                    try:
+                        await client.send_message(int(ref_id), f"🎉 **Badhai Ho!** {target} referrals poore hone par aapko **{rdays} Days Free VIP** mila hai!")
+                    except Exception:
+                        pass
+                db.save()
+
+        # Verification Callback
+        if param.startswith("verify_"):
+            tok = param.split("_", 1)[1]
+            if PENDING_VERIFY.get(uid) == tok:
+                db.set_verified(uid)
+                del PENDING_VERIFY[uid]
+                await message.reply_text(f"✅ **Verification Successful!** Agle **{Config.VERIFY_HOURS} ghante** tak direct access unlocked hai.")
+            else:
+                await message.reply_text("⚠️ Link expire ho gaya hai. Dobara search karein.")
+            return
+
+        # Direct File Deep-Link
+        if param.startswith("file_"):
+            msg_id = int(param.split("_", 1)[1])
+            ok, missing = await check_force_sub(client, uid)
+            if not ok:
+                return await message.reply_text(
+                    Script.FORCE_SUB_TXT,
+                    reply_markup=build_fsub_buttons(missing, f"https://t.me/{me.username}?start=file_{msg_id}")
+                )
+            return await deliver_file_with_checks(client, message.chat.id, uid, msg_id)
+
+    prices = db.data["settings"]["prices"]
+    btns = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 Upcoming Releases (1 Month)", callback_data="menu_upcoming"),
+         InlineKeyboardButton("📺 Live TV & Sports", callback_data="menu_tv")],
+        [InlineKeyboardButton("🔥 Trending Movies", callback_data="menu_trending"),
+         InlineKeyboardButton("📌 My Watchlist", callback_data="menu_watchlist")],
+        [InlineKeyboardButton(f"💎 VIP Plans (₹{prices['7']}+)", callback_data="vip_plans"),
+         InlineKeyboardButton("🎁 Refer & Earn VIP", callback_data="menu_refer")],
+        [InlineKeyboardButton("📖 Help", callback_data="help_menu"),
+         InlineKeyboardButton("ℹ️ About", callback_data="about_menu")]
+    ])
+    await message.reply_text(f_txt(Script.START_TXT.format(mention=user.mention), "welcome"), reply_markup=btns)
+
+@app.on_message(filters.command("upcoming"))
+async def upcoming_cmd(client, message):
+    entries = await fetch_monthly_upcoming()
+    if not entries:
+        return await message.reply_text("📅 Agle 30 dinon ki list abhi update ho rahi hai. Jald hi nayi releases dikhengi!")
+    lines = ["📅 **NEXT 30 DAYS — OTT & THEATRE RELEASES**\n"]
+    buttons = []
+    for idx, item in enumerate(entries[:20], 1):
+        lines.append(
+            f"**{idx}. {item['title']}** ({item.get('lang', 'Hindi')})\n"
+            f"   🗓️ {item['day']} — **{item['pretty_date']}**\n"
+            f"   📺 Platform: **{item['platform']}**"
+        )
+        buttons.append([InlineKeyboardButton(f"🔔 Remind: {item['title'][:32]}", callback_data=f"rem_{item['title'][:30]}")])
+    text = f_txt("\n".join(lines), "upcoming")
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons[:10]))
+
+@app.on_message(filters.command(["tv", "livetv"]))
+async def livetv_cmd(client, message):
+    channels = db.data.get("live_tv", [])
+    if not channels:
+        return await message.reply_text("📺 Abhi koi Live TV channel active nahi hai.")
+    btns = []
+    for idx, ch in enumerate(channels[:20]):
+        btns.append([InlineKeyboardButton(f"📺 [{ch['category']}] {ch['name']}", callback_data=f"tvplay_{idx}")])
+    await message.reply_text("📡 **Live TV & Sports Channels**\nApna pasandida channel chunein:", reply_markup=InlineKeyboardMarkup(btns))
+
+@app.on_message(filters.command("redeem") & filters.private)
+async def redeem_cmd(client, message):
+    if len(message.command) < 2:
+        return await message.reply_text("Usage: `/redeem CODE`")
+    code = message.command[1].upper()
+    kdata = db.data.get("redeem_keys", {}).get(code)
+    if not kdata or kdata["uses"] <= 0:
+        return await message.reply_text("❌ Invalid ya expired Promo Code!")
+    kdata["uses"] -= 1
+    if kdata["uses"] <= 0:
+        del db.data["redeem_keys"][code]
+    info = db.add_vip(message.from_user.id, kdata["days"], source=f"Redeem ({code})")
+    await send_log(client, f"🎟️ **Promo Redeemed:** User `{message.from_user.id}` | Code `{code}` | +{kdata['days']} Days | Expiry: {format_ist(info['expiry'])}")
+    await message.reply_text(f"🎉 **Code Redeemed!** Aapko **{kdata['days']} Days VIP** mil gaya hai!\nValid Till: {format_ist(info['expiry'])}")
+
+@app.on_message(filters.command("refer") & filters.private)
+async def refer_cmd(client, message):
+    me = await client.get_me()
+    uid = str(message.from_user.id)
+    cnt = db.data["referrals"].get(uid, 0)
+    target = db.data["settings"].get("ref_target", 5)
+    rdays = db.data["settings"].get("ref_reward_days", 3)
+    link = f"https://t.me/{me.username}?start=ref_{uid}"
+    await message.reply_text(
+        f"🎁 **Refer & Earn Free VIP!**\n\n"
+        f"Har **{target} doston** ko invite karne par aapko **{rdays} Days Free VIP** milega!\n"
+        f"• **Aapke Referrals:** {cnt}/{target}\n"
+        f"• **Aapka Invite Link:**\n`{link}`"
+    )
+
+@app.on_message(filters.command("vip") & filters.private)
+async def vip_cmd(client, message):
+    p = db.data["settings"]["prices"]
+    btns = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"⚡ 7 Days — ₹{p['7']}", callback_data=f"pay_{p['7']}_7")],
+        [InlineKeyboardButton(f"🔥 30 Days — ₹{p['30']}", callback_data=f"pay_{p['30']}_30")],
+        [InlineKeyboardButton(f"👑 90 Days — ₹{p['90']}", callback_data=f"pay_{p['90']}_90")]
+    ])
+    await message.reply_text(f_txt(Script.VIP_PLANS_TXT.format(p7=p["7"], p30=p["30"], p90=p["90"]), "vip"), reply_markup=btns)
+
+@app.on_message(filters.photo & filters.private)
+async def payment_proof(client, message):
+    user = message.from_user
+    if user.id == Config.ADMIN_ID:
+        return
+    await message.forward(Config.LOG_CHANNEL_ID or Config.ADMIN_ID)
+    await send_log(
+        client,
+        f"💳 **New VIP Payment Screenshot!**\n• **User:** {user.mention} (`{user.id}`)\n• **Time:** {format_ist(int(time.time()))}\n\nActivate:\n`/addvip {user.id} 30`"
+    )
+    await message.reply_text(f"✅ **Screenshot bhej diya gaya hai!** Verify hote hi aapka VIP activate ho jayega. Help: {Config.SUPPORT_USER}")
+
+# --- DELIVER FILE WITH VERIFICATION, FREE TRIAL & STREAM LINKS ---
+async def deliver_file_with_checks(client, chat_id: int, user_id: int, msg_id: int):
+    uid_str = str(user_id)
+    free_trial = db.data["settings"].get("first_file_free", True) and uid_str not in db.data.get("trial_used", [])
+
+    if not db.is_verified(user_id):
+        if free_trial:
+            db.data["trial_used"].append(uid_str)
+            db.save()
+            await client.send_message(chat_id, "🎁 **Welcome Gift:** Aapki pehli movie file bina kisi verification link ke direct bheji ja rahi hai!")
+        else:
+            me = await client.get_me()
+            tok = f"{user_id}{int(time.time())}"
+            PENDING_VERIFY[user_id] = tok
+            surl = await get_shortlink(f"https://t.me/{me.username}?start=verify_{tok}")
+            btn = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔐 Verify Now (1-Step)", url=surl)],
+                [InlineKeyboardButton("💎 Buy VIP (Zero Ads)", callback_data="vip_plans")]
+            ])
+            return await client.send_message(chat_id, Script.VERIFY_TXT.format(verify_hours=Config.VERIFY_HOURS), reply_markup=btn)
+
+    file_info = db.get_file(msg_id)
+    if not file_info:
+        return await client.send_message(chat_id, "❌ Yeh file database mein nahi mili.")
+
+    wm = db.data["settings"]["watermark"]
+    cap = f_txt(f"🎬 **{file_info['name']}**\n📦 **Size:** {format_size(file_info['size'])}\n\n{wm}", "search")
+    protect = db.data["settings"].get("protect_content", False)
+
+    extra_rows = []
+    if db.data["settings"].get("web_stream"):
+        dl_url, watch_url = build_links(msg_id)
+        if dl_url and watch_url:
+            extra_rows.append([
+                InlineKeyboardButton("▶️ Watch Online", url=watch_url),
+                InlineKeyboardButton("⚡ Direct Download", url=dl_url)
+            ])
+    extra_rows.append([
+        InlineKeyboardButton("📌 Save Watchlist", callback_data=f"wl_add_{msg_id}"),
+        InlineKeyboardButton("🎥 YouTube Recap", url=Config.YT_CHANNEL)
+    ])
+
+    try:
+        sent = await client.copy_message(
+            chat_id=chat_id,
+            from_chat_id=file_info.get("chat_id", Config.DB_CHANNEL_ID),
+            message_id=msg_id,
+            caption=cap,
+            protect_content=protect,
+            reply_markup=InlineKeyboardMarkup(extra_rows)
+        )
+        warn = await client.send_message(
+            chat_id,
+            f"⏳ Copyright safety ke liye yeh file **{Config.AUTO_DELETE_SECONDS // 60} minute** mein auto-delete ho jayegi!"
+        )
+        asyncio.create_task(auto_delete_task([sent, warn], Config.AUTO_DELETE_SECONDS))
+    except Exception as e:
+        await client.send_message(chat_id, f"❌ Error: `{e}`")
+
+# --- SMART SEARCH (DM + APPROVED GROUPS) ---
+def render_results_markup(results, query: str, page: int = 0, q_filter: str = "ALL"):
+    filtered = results
+    if q_filter != "ALL":
+        filtered = [r for r in results if q_filter.lower() in r["name"].lower()] or results
+
+    per_page = 8
+    total_pages = max(1, (len(filtered) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    chunk = filtered[page * per_page : (page + 1) * per_page]
+
+    rows = []
+    # Quality Filter Row
+    rows.append([
+        InlineKeyboardButton("480p", callback_data=f"flt_480p_{query[:20]}"),
+        InlineKeyboardButton("720p", callback_data=f"flt_720p_{query[:20]}"),
+        InlineKeyboardButton("1080p", callback_data=f"flt_1080p_{query[:20]}"),
+        InlineKeyboardButton("All", callback_data=f"flt_ALL_{query[:20]}")
+    ])
+    for item in chunk:
+        rows.append([InlineKeyboardButton(f"📁 [{format_size(item['size'])}] {item['name'][:38]}", callback_data=f"get_{item['msg_id']}")])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"pg_{page-1}_{q_filter}_{query[:18]}"))
+        nav.append(InlineKeyboardButton(f"Page {page+1}/{total_pages}", callback_data="noop"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"pg_{page+1}_{q_filter}_{query[:18]}"))
+        rows.append(nav)
+
+    if len(filtered) > 1:
+        rows.append([InlineKeyboardButton(f"📦 Send All ({min(len(filtered), 10)} Files)", callback_data=f"batch_{query[:24]}")])
+    rows.append([InlineKeyboardButton("💎 Buy VIP (Direct Download)", callback_data="vip_plans")])
+    return InlineKeyboardMarkup(rows)
+
+@app.on_message(filters.text & ~filters.command(["start", "admin", "settings", "setting", "fonts", "upcoming", "tv", "livetv", "redeem", "refer", "vip", "addvip", "delvip", "genkey", "allowchat", "removechat", "addupcoming", "addtv", "adddb", "addfsub", "broadcast", "index", "genlink"]))
+async def unified_search_handler(client, message):
+    if not message.from_user:
+        return
+    uid = message.from_user.id
+    if uid in db.data.get("banned", []):
+        return
+
+    # Group Check
+    if message.chat.type != enums.ChatType.PRIVATE:
+        if message.chat.id not in db.data.get("allowed_chats", []):
+            return
+
+    # Anti-Flood Cooldown
+    now = time.time()
+    if uid != Config.ADMIN_ID and (now - USER_COOLDOWN.get(uid, 0)) < 2.0:
+        return
+    USER_COOLDOWN[uid] = now
+    db.add_user(uid)
+
+    if db.data["settings"].get("maintenance") and uid != Config.ADMIN_ID:
+        return await message.reply_text(f_txt(Script.MAINTENANCE_TXT.format(force_link=Config.FORCE_LINK), "help"))
+
+    query = message.text.strip()
+    if len(query) < 2 or query.startswith("/"):
+        return
+
+    me = await client.get_me()
+    ok, missing = await check_force_sub(client, uid)
+    if not ok:
+        return await message.reply_text(
+            Script.FORCE_SUB_TXT,
+            reply_markup=build_fsub_buttons(missing, f"https://t.me/{me.username}?start=start")
+        )
+
+    results = db.search_files(query)
+
+    # 3-Layer Smart Spell-Check + IMDb Auto-Correct + Google Helper
+    if not results:
+        imdb = await fetch_imdb_info(query)
+        rows = []
+        spell_hint = ""
+        if imdb and imdb.get("title"):
+            corrected = imdb["title"]
+            spell_hint = f"\n💡 **Kya aapka matlab yeh hai?** *(Tap karke copy karein)*:\n👉 `{corrected}` ({imdb.get('year', '')})\n"
+            auto_res = db.search_files(corrected)
+            if auto_res:
+                results = auto_res
+                query = corrected
+            else:
+                rows.append([InlineKeyboardButton(f"🔍 Search: {corrected[:35]}", callback_data=f"sug_{corrected[:30]}")])
+
+        if not results:
+            for s in db.fuzzy_suggestions(query):
+                rows.append([InlineKeyboardButton(f"📁 {s[:40]}", callback_data=f"sug_{s[:30]}")])
+            google_url = f"https://www.google.com/search?q={urllib.parse.quote(query + ' movie release name')}"
+            rows.append([InlineKeyboardButton("🌐 Google Par Sahi Spelling Dekhein", url=google_url)])
+            rows.append([InlineKeyboardButton("📩 Request This Movie", callback_data=f"req_{query[:35]}")])
+            return await message.reply_text(
+                f"❌ **\"{query}\" naam se koi file nahi mili!**\n{spell_hint}\n"
+                f"• Google par sahi spelling check karke copy-paste karein, ya niche **Request** dabayein!",
+                reply_markup=InlineKeyboardMarkup(rows)
+            )
+
+    # Respect Result Delivery Mode
+    rmode = db.data["settings"].get("result_mode", "dm")
+    if message.chat.type != enums.ChatType.PRIVATE and rmode == "dm":
+        btn = InlineKeyboardMarkup([[InlineKeyboardButton("📩 Check Results in Bot DM", url=f"https://t.me/{me.username}?start=file_{results[0]['msg_id']}")]])
+        m = await message.reply_text(f"🎬 **{len(results)} files** mili hain! Niche button dabakar DM mein lein:", reply_markup=btn)
+        return asyncio.create_task(auto_delete_task([m], 120))
+
+    if rmode == "channel" and uid != Config.ADMIN_ID:
+        ch = db.data["settings"].get("result_channel", Config.FORCE_CHANNEL)
+        btn = InlineKeyboardMarkup([[InlineKeyboardButton("📢 Channel Mein Dekhein & Download Karein", url=f"https://t.me/{str(ch).replace('@', '')}")]])
+        return await message.reply_text(f"🎬 **{query}** ke **{len(results)}** prints hamare official channel par available hain:", reply_markup=btn)
+
+    header = f_txt(f"🎬 **Search Results:** `{query}`\n📊 **Total Found:** {len(results)} files", "search")
+    markup = render_results_markup(results, query, page=0)
+    sent_msg = await message.reply_text(header, reply_markup=markup)
+    if message.chat.type != enums.ChatType.PRIVATE:
+        asyncio.create_task(auto_delete_task([sent_msg], 300))
+
+# --- INLINE SEARCH MODE (@Bot movie) ---
+@app.on_inline_query()
+async def inline_search(client, iq):
+    q = iq.query.strip()
+    results = db.search_files(q) if q else db.data["files"][-10:]
+    me = await client.get_me()
+    articles = []
+    for item in results[:20]:
+        deep = f"https://t.me/{me.username}?start=file_{item['msg_id']}"
+        articles.append(
+            InlineQueryResultArticle(
+                title=item["name"],
+                description=f"Size: {format_size(item['size'])} • Tap to Download",
+                input_message_content=InputTextMessageContent(f"🎬 **{item['name']}**\n📦 Size: {format_size(item['size'])}"),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📥 Download Now", url=deep)]])
+            )
+        )
+    await iq.answer(articles, cache_time=10)
+
+# --- ALL CALLBACK HANDLERS ---
+@app.on_callback_query()
+async def cb_handler(client, cq):
+    data = cq.data
+    uid = cq.from_user.id
+
+    if data == "noop":
+        return await cq.answer()
+    if data == "close_msg":
+        return await cq.message.delete()
+
+    # Admin Panel Callbacks
+    if uid == Config.ADMIN_ID:
+        if data == "adm_home":
+            return await cq.message.edit_text("🛠️ **MovieFilterPro v3.0 — Admin Control Panel**", reply_markup=build_admin_panel())
+        if data == "adm_tog_maint":
+            db.data["settings"]["maintenance"] = not db.data["settings"]["maintenance"]
+            db.save()
+            return await cq.message.edit_reply_markup(build_admin_panel())
+        if data == "adm_cycle_rmode":
+            modes = ["dm", "group", "channel", "hybrid"]
+            cur = db.data["settings"].get("result_mode", "dm")
+            db.data["settings"]["result_mode"] = modes[(modes.index(cur) + 1) % len(modes)]
+            db.save()
+            return await cq.message.edit_reply_markup(build_admin_panel())
+        if data == "adm_tog_prot":
+            db.data["settings"]["protect_content"] = not db.data["settings"]["protect_content"]
+            db.save()
+            return await cq.message.edit_reply_markup(build_admin_panel())
+        if data == "adm_tog_boot":
+            db.data["settings"]["startup_user_notify"] = not db.data["settings"]["startup_user_notify"]
+            db.save()
+            return await cq.message.edit_reply_markup(build_admin_panel())
+        if data == "adm_tog_trial":
+            db.data["settings"]["first_file_free"] = not db.data["settings"]["first_file_free"]
+            db.save()
+            return await cq.message.edit_reply_markup(build_admin_panel())
+        if data == "adm_tog_apost":
+            db.data["settings"]["auto_post_channel"] = not db.data["settings"]["auto_post_channel"]
+            db.save()
+            return await cq.message.edit_reply_markup(build_admin_panel())
+        if data == "adm_fonts_menu":
+            return await cq.message.edit_text("🎨 **Font Studio** — Section chunein:", reply_markup=build_fonts_menu())
+        if data.startswith("fsec_"):
+            sec = data.split("_", 1)[1]
+            rows = [[InlineKeyboardButton(lbl, callback_data=f"fset_{sec}_{key}")] for key, lbl in FONT_LABELS.items()]
+            rows.append([InlineKeyboardButton("🔙 Back", callback_data="adm_fonts_menu")])
+            return await cq.message.edit_text(f"🎨 **{sec.upper()}** ke liye Font Style chunein:", reply_markup=InlineKeyboardMarkup(rows))
+        if data.startswith("fset_"):
+            _, sec, style = data.split("_", 2)
+            if sec == "all":
+                for k in db.data["settings"]["fonts"]:
+                    db.data["settings"]["fonts"][k] = style
+            else:
+                db.data["settings"]["fonts"][sec] = style
+            db.save()
+            await cq.answer(f"✅ Font Updated: {style}")
+            return await cq.message.edit_text("🎨 **Font Studio Updated!**", reply_markup=build_fonts_menu())
+        if data == "adm_stats":
+            now = time.time()
+            vips = sum(1 for v in db.data["vip"].values() if (v["expiry"] if isinstance(v, dict) else v) > now)
+            ds = db.data["daily_stats"]
+            return await cq.answer(
+                f"Files: {len(db.data['files'])} | Users: {len(db.data['users'])} | VIPs: {vips} | Today Searches: {ds.get('searches', 0)}",
+                show_alert=True
+            )
+        if data == "adm_cleandb":
+            rem = db.clean_duplicates()
+            return await cq.answer(f"🧹 {rem} duplicate files deleted!", show_alert=True)
+        if data == "adm_backup":
+            db.save()
+            await cq.answer("💾 Sending backup...")
+            return await cq.message.reply_document("database.json", caption="💾 Manual Database Backup")
+        if data == "adm_cmds":
+            return await cq.message.edit_text(
+                "📖 **Admin Commands:**\n"
+                "• `/addvip ID DAYS` • `/delvip ID`\n"
+                "• `/genkey DAYS USES` • `/broadcast all|free|vip`\n"
+                "• `/addupcoming Title | YYYY-MM-DD | Platform | Lang`\n"
+                "• `/addtv Cat | Name | URL` • `/genlink` (reply file)\n"
+                "• `/allowchat ID` • `/removechat ID` • `/adddb ID` • `/addfsub @ch`",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="adm_home")]])
+            )
+
+    # User Menus & Actions
+    if data == "help_menu":
+        return await cq.message.edit_text(
+            f_txt(Script.HELP_TXT.format(verify_hours=Config.VERIFY_HOURS, support=Config.SUPPORT_USER), "help"),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="back_start")]])
+        )
+    if data == "about_menu":
+        return await cq.message.edit_text(
+            f_txt(Script.ABOUT_TXT.format(channel=f"@{Config.FORCE_CHANNEL}", auto_del=Config.AUTO_DELETE_SECONDS // 60, support=Config.SUPPORT_USER), "help"),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="back_start")]])
+        )
+    if data == "back_start":
+        p = db.data["settings"]["prices"]
+        btns = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📅 Upcoming Releases (1 Month)", callback_data="menu_upcoming"),
+             InlineKeyboardButton("📺 Live TV & Sports", callback_data="menu_tv")],
+            [InlineKeyboardButton("🔥 Trending Movies", callback_data="menu_trending"),
+             InlineKeyboardButton("📌 My Watchlist", callback_data="menu_watchlist")],
+            [InlineKeyboardButton(f"💎 VIP Plans (₹{p['7']}+)", callback_data="vip_plans"),
+             InlineKeyboardButton("🎁 Refer & Earn VIP", callback_data="menu_refer")],
+            [InlineKeyboardButton("📖 Help", callback_data="help_menu"),
+             InlineKeyboardButton("ℹ️ About", callback_data="about_menu")]
+        ])
+        return await cq.message.edit_text(f_txt(Script.START_TXT.format(mention=cq.from_user.mention), "welcome"), reply_markup=btns)
+
+    if data == "menu_upcoming":
+        await cq.answer()
+        return await upcoming_cmd(client, cq.message)
+    if data == "menu_tv":
+        await cq.answer()
+        return await livetv_cmd(client, cq.message)
+    if data == "menu_refer":
+        await cq.answer()
+        cq.message.from_user = cq.from_user
+        return await refer_cmd(client, cq.message)
+    if data == "menu_trending":
+        top = sorted(db.data.get("search_counts", {}).items(), key=lambda x: x[1], reverse=True)[:10]
+        if not top:
+            return await cq.answer("Abhi trending data ban raha hai!", show_alert=True)
+        rows = [[InlineKeyboardButton(f"🔥 {k.title()} ({v}x)", callback_data=f"sug_{k[:30]}")] for k, v in top]
+        return await cq.message.reply_text("🔥 **Top Trending Searches:**", reply_markup=InlineKeyboardMarkup(rows))
+    if data == "menu_watchlist":
+        wl = db.data.get("watchlist", {}).get(str(uid), [])
+        if not wl:
+            return await cq.answer("Aapki Watchlist abhi khali hai!", show_alert=True)
+        rows = []
+        for mid in wl[-15:]:
+            fi = db.get_file(mid)
+            if fi:
+                rows.append([InlineKeyboardButton(f"🎬 {fi['name'][:40]}", callback_data=f"get_{mid}")])
+        return await cq.message.reply_text("📌 **Aapki Saved Watchlist:**", reply_markup=InlineKeyboardMarkup(rows))
+
+    if data.startswith("wl_add_"):
+        mid = int(data.split("_")[2])
+        wl = db.data["watchlist"].setdefault(str(uid), [])
+        if mid not in wl:
+            wl.append(mid)
+            db.save()
+        return await cq.answer("📌 Watchlist mein save ho gaya!", show_alert=True)
+
+    if data.startswith("rem_"):
+        title = data.split("_", 1)[1].lower()
+        lst = db.data["reminders"].setdefault(title, [])
+        if uid not in lst:
+            lst.append(uid)
+            db.save()
+        return await cq.answer("🔔 Reminder set! Upload hote hi DM aa jayega.", show_alert=True)
+
+    if data.startswith("req_"):
+        mname = data.split("_", 1)[1]
+        await cq.answer("✅ Request bhej di gayi hai!", show_alert=True)
+        return await send_log(client, f"📩 **Movie Request:** `{mname}`\n• **User:** {cq.from_user.mention} (`{uid}`)")
+
+    if data == "vip_plans":
+        p = db.data["settings"]["prices"]
+        btns = InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"⚡ 7 Days — ₹{p['7']}", callback_data=f"pay_{p['7']}_7")],
+            [InlineKeyboardButton(f"🔥 30 Days — ₹{p['30']}", callback_data=f"pay_{p['30']}_30")],
+            [InlineKeyboardButton(f"👑 90 Days — ₹{p['90']}", callback_data=f"pay_{p['90']}_90")],
+            [InlineKeyboardButton("🔙 Back", callback_data="back_start")]
+        ])
+        return await cq.message.edit_text(f_txt(Script.VIP_PLANS_TXT.format(p7=p["7"], p30=p["30"], p90=p["90"]), "vip"), reply_markup=btns)
+
+    if data.startswith("pay_"):
+        _, amt, days = data.split("_")
+        uri = f"upi://pay?pa={Config.UPI_ID}&pn={urllib.parse.quote(Config.UPI_NAME)}&am={amt}&cu=INR"
+        qr = qrcode.make(uri)
+        bio = io.BytesIO()
+        bio.name = "qr.png"
+        qr.save(bio, "PNG")
+        bio.seek(0)
+        await cq.answer()
+        return await cq.message.reply_photo(
+            photo=bio,
+            caption=f_txt(Script.QR_PAY_TXT.format(amount=amt, days=days, upi_id=Config.UPI_ID, upi_name=Config.UPI_NAME, support=Config.SUPPORT_USER), "vip")
+        )
+
+    if data.startswith("tvplay_"):
+        idx = int(data.split("_")[1])
+        channels = db.data.get("live_tv", [])
+        if idx >= len(channels):
+            return await cq.answer("Channel not found", show_alert=True)
+        ch = channels[idx]
+        if not db.is_verified(uid):
+            me = await client.get_me()
+            tok = f"{uid}{int(time.time())}"
+            PENDING_VERIFY[uid] = tok
+            surl = await get_shortlink(f"https://t.me/{me.username}?start=verify_{tok}")
+            return await cq.message.reply_text(
+                Script.VERIFY_TXT.format(verify_hours=Config.VERIFY_HOURS),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔐 Verify to Watch Live TV", url=surl)]])
+            )
+        rows = [[InlineKeyboardButton("▶️ Open Live Stream", url=ch["url"])]]
+        if Config.BASE_URL and ".m3u8" in ch["url"]:
+            p_url = f"{Config.BASE_URL.rstrip('/')}/tvplayer?url={urllib.parse.quote(ch['url'])}&name={urllib.parse.quote(ch['name'])}"
+            rows.insert(0, [InlineKeyboardButton("🌐 Watch in Built-in Web Player", url=p_url)])
+        await cq.answer()
+        return await cq.message.reply_text(f"📺 **{ch['name']}** ({ch['category']})\nStream Link:\n`{ch['url']}`", reply_markup=InlineKeyboardMarkup(rows))
+
+    if data.startswith("flt_"):
+        _, qf, q = data.split("_", 2)
+        res = db.search_files(q)
+        await cq.answer(f"Filter: {qf}")
+        return await cq.message.edit_reply_markup(render_results_markup(res, q, page=0, q_filter=qf))
+
+    if data.startswith("pg_"):
+        _, pg, qf, q = data.split("_", 3)
+        res = db.search_files(q)
+        await cq.answer()
+        return await cq.message.edit_reply_markup(render_results_markup(res, q, page=int(pg), q_filter=qf))
+
+    if data.startswith("sug_"):
+        q = data.split("_", 1)[1]
+        res = db.search_files(q)
+        await cq.answer()
+        if res:
+            return await cq.message.reply_text(f"🎬 **Results for:** `{q}`", reply_markup=render_results_markup(res, q))
+        return
+
+    if data.startswith("batch_"):
+        q = data.split("_", 1)[1]
+        res = db.search_files(q)[:10]
+        await cq.answer("📦 Sending all files...")
+        for item in res:
+            await deliver_file_with_checks(client, uid, uid, item["msg_id"])
+            await asyncio.sleep(0.5)
+        return
+
+    if data.startswith("get_"):
+        mid = int(data.split("_")[1])
+        await cq.answer("📤 Processing...")
+        return await deliver_file_with_checks(client, uid, uid, mid)
+
+if __name__ == "__main__":
+    loop = asyncio.get_event_loop()
+    loop.create_task(startup_tasks())
+    loop.create_task(expiry_watcher())
+    print("🚀 MovieFilterPro v3.0 Running...")
+    app.run()

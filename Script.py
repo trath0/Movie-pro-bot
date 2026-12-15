@@ -1,61 +1,67 @@
-class script(object):
-    START_TXT = '''<b>👋 ʜᴇʟʟᴏ {},
+class Script:
+    START_TXT = """👋 **Welcome {mention}!**
 
-🎬 ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ ᴛʜᴇ ᴘʀᴇᴍɪᴜᴍ ᴍᴏᴠɪᴇ & ᴡᴇʙ-ꜱᴇʀɪᴇꜱ ꜰɪʟᴛᴇʀ ʙᴏᴛ!
+Main **MovieFilterPro v3.0** hoon — aapka all-in-one **Movies, Web Series, Live TV & OTT Release** assistant!
 
-<blockquote>🔍 ᴊᴜꜱᴛ ꜱᴇɴᴅ ᴍᴇ ᴀɴʏ ᴍᴏᴠɪᴇ ᴏʀ ꜱᴇʀɪᴇꜱ ɴᴀᴍᴇ (ᴇ.ɢ., <code>Pushpa 2</code>, <code>Money Heist S01</code>).</blockquote>
+✨ **Kya-Kya Kar Sakte Hain:**
+• Kisi bhi Movie ya Series ka naam bhejein
+• `/upcoming` — Poore 1 Mahine ke OTT & Theatre Releases
+• `/tv` — Live TV Channels & Sports Streams
+• `/trending` • `/latest` • `/watchlist` • `/refer`
 
-⚡ ꜰᴀꜱᴛ ᴅᴏᴡɴʟᴏᴀᴅꜱ • ɪᴍᴅʙ ɪɴꜰᴏ • 24/7 ᴏɴʟɪɴᴇ</b>'''
+👇 Niche buttons ya seedha movie ka naam likhein:"""
 
-    FORCE_SUB_TXT = '''<b>⚠️ ᴀᴄᴄᴇꜱꜱ ᴅᴇɴɪᴇᴅ!
+    HELP_TXT = """📖 **Bot Kaise Use Karein?**
 
-🔒 ʏᴏᴜ ᴍᴜꜱᴛ ᴊᴏɪɴ ᴏᴜʀ ᴏꜰꜰɪᴄɪᴀʟ ᴄʜᴀɴɴᴇʟ ᴛᴏ ᴜꜱᴇ ᴛʜɪꜱ ʙᴏᴛ.
+1️⃣ **Search:** Bas movie ya series ka naam type karein (e.g., `Pushpa 2`, `Mirzapur S03`).
+2️⃣ **Filter:** Web series mein Season (`S01`) aur Quality (`720p/1080p`) buttons chunein, ya **Send All Episodes** dabayein.
+3️⃣ **Verification:** Free users ko har {verify_hours} ghante mein 1-step verify karna hoga.
+4️⃣ **VIP Membership:** Bina kisi ad/link ke direct files, batch download & Live TV ke liye `/vip` lein!
 
-👇 ᴄʟɪᴄᴋ 'ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ' ʙᴇʟᴏᴡ ᴀɴᴅ ᴛʜᴇɴ ᴛᴀᴘ 'ᴛʀʏ ᴀɢᴀɪɴ'.</b>'''
+💬 Support: {support}"""
 
-    VERIFY_TXT = '''<b>🔐 ᴠᴇʀɪꜰɪꜰɪᴄᴀᴛɪᴏɴ ʀᴇǫᴜɪʀᴇᴅ!
+    ABOUT_TXT = """ℹ️ **About MovieFilterPro v3.0**
 
-⏳ ʏᴏᴜʀ ꜰʀᴇᴇ ᴀᴄᴄᴇꜱꜱ ᴛᴏᴋᴇɴ ʜᴀꜱ ᴇxᴘɪʀᴇᴅ.
+• **Official Channel:** {channel}
+• **Auto-Delete Timer:** {auto_del} Minutes
+• **Support:** {support}
+• **Engine:** Pyrogram + Built-in Web Streamer ⚡"""
 
-<blockquote>✨ ᴄᴏᴍᴘʟᴇᴛᴇ 1 ꜱɪᴍᴘʟᴇ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ᴛᴏ ᴜɴʟᴏᴄᴋ <b>{} ʜᴏᴜʀꜱ</b> ᴏꜰ ᴜɴʟɪᴍɪᴛᴇᴅ ᴅɪʀᴇᴄᴛ ᴍᴏᴠɪᴇꜱ!</blockquote>
+    MAINTENANCE_TXT = """🛠️ **Bot Maintenance Mode Active**
 
-💎 <i>ᴡᴀɴᴛ ᴢᴇʀᴏ ᴀᴅꜱ? ᴄʟɪᴄᴋ 'ʙᴜʏ ᴠɪᴘ' ʙᴇʟᴏᴡ.</i></b>'''
+Abhi bot par naye updates aur database indexing ka kaam chal raha hai.
+Kripya thodi der baad dobara try karein!
 
-    VERIFIED_SUCCESS_TXT = '''<b>✅ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟ!
+📢 Updates ke liye channel join karein: {force_link}"""
 
-🎉 ʏᴏᴜ ɴᴏᴡ ʜᴀᴠᴇ <b>{} ʜᴏᴜʀꜱ</b> ᴏꜰ ꜰʀᴇᴇ ᴅɪʀᴇᴄᴛ ᴀᴄᴄᴇꜱꜱ. ꜱᴇᴀʀᴄʜ ᴀɴʏ ᴍᴏᴠɪᴇ ɴᴏᴡ!</b>'''
+    FORCE_SUB_TXT = """⚠️ **Channel Join Karna Zaroori Hai!**
 
-    VIP_TXT = '''<b>💎 ᴄʜᴏᴏꜱᴇ ʏᴏᴜʀ ᴠɪᴘ ᴘʟᴀɴ
+File ya feature access karne ke liye pehle niche diye gaye sabhi channels join karein, phir **Try Again** par click karein."""
 
-🚫 ɴᴏ ᴀᴅꜱ • ⚡ ᴅɪʀᴇᴄᴛ ꜰɪʟᴇꜱ • 🚀 ᴘʀɪᴏʀɪᴛʏ ʀᴇǫᴜᴇꜱᴛꜱ
+    VERIFY_TXT = """🔐 **1-Step Verification Required**
 
-<blockquote>👇 ɴɪᴄʜᴇ ᴅɪʏᴇ ɢᴀʏᴇ ᴘʟᴀɴ ʙᴜᴛᴛᴏɴ ᴘᴀʀ ᴄʟɪᴄᴋ ᴋᴀʀᴇɪɴ—ᴘᴀʏᴍᴇɴᴛ ᴋᴇ ʟɪʏᴇ ɪɴꜱᴛᴀɴᴛ ᴜᴘɪ ǫʀ ᴄᴏᴅᴇ ɢᴇɴᴇʀᴀᴛᴇ ʜᴏ ᴊᴀʏᴇɢᴀ!</blockquote></b>'''
+Free users ko har **{verify_hours} ghante** mein ek baar verify karna hota hai.
+Niche **Verify Now** par click karke chhota step complete karein, phir aapko direct access mil jayega!
 
-    QR_PAY_TXT = '''<b>📲 ꜱᴄᴀɴ & ᴘᴀʏ ₹{} ᴠɪᴀ ᴀɴʏ ᴜᴘɪ ᴀᴘᴘ
+💎 *Ads se bachne ke liye VIP Plan lein.*"""
 
-📦 ꜱᴇʟᴇᴄᴛᴇᴅ ᴘʟᴀɴ: <b>{}</b>
-💳 ᴜᴘɪ ɪᴅ: <code>{}</code>
-🆔 ʏᴏᴜʀ ɪᴅ: <code>{}</code>
+    VIP_PLANS_TXT = """💎 **VIP Membership Plans**
 
-📸 <i>ᴘᴀʏᴍᴇɴᴛ ᴋᴇ ʙᴀᴀᴅ ɴɪᴄʜᴇ 'ꜱᴇɴᴅ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ' ʙᴜᴛᴛᴏɴ ᴅᴀʙᴀ ᴋᴀʀ ᴀᴘɴᴀ ᴘᴀʏᴍᴇɴᴛ ꜱᴄʀᴇᴇɴꜱʜᴏᴛ ʏᴀʜɪ ʙʜᴇᴊ ᴅᴇɪɴ!</i></b>'''
+✅ No Shortener Links / Zero Ads
+✅ Instant Direct File & Web Stream Links
+✅ One-Click "Send All Episodes" Batch Download
+✅ Full Live TV & Priority Movie Requests
 
-    AUTO_DEL_TXT = '''<b>⚠️ ɪᴍᴘᴏʀᴛᴀɴᴛ ɴᴏᴛɪᴄᴇ:
+📌 **Plans:**
+• **7 Days VIP:** ₹{p7}
+• **30 Days VIP:** ₹{p30}
+• **90 Days VIP:** ₹{p90}
 
-🗑️ ᴛʜɪꜱ ꜰɪʟᴇ ᴡɪʟʟ ʙᴇ ᴀᴜᴛᴏ-ᴅᴇʟᴇᴛᴇᴅ ɪɴ <b>{} ᴍɪɴᴜᴛᴇꜱ</b> ᴛᴏ ᴀᴠᴏɪᴅ ᴄᴏᴘʏʀɪɢʜᴛ ɪꜱꜱᴜᴇꜱ.
+👇 Plan select karein (Instant UPI QR Code milega):"""
 
-📥 <i>ᴘʟᴇᴀꜱᴇ ꜰᴏʀᴡᴀʀᴅ ɪᴛ ᴛᴏ ʏᴏᴜʀ 'ꜱᴀᴠᴇᴅ ᴍᴇꜱꜱᴀɢᴇꜱ' ɴᴏᴡ!</i></b>'''
+    QR_PAY_TXT = """📲 **Scan & Pay ₹{amount} ({days} Days VIP)**
 
-    HELP_TXT = '''<b>📚 ʜᴏᴡ ᴛᴏ ᴜꜱᴇ ᴛʜɪꜱ ʙᴏᴛ?
+• **UPI ID:** `{upi_id}`
+• **Name:** {upi_name}
 
-1️⃣ ᴛʏᴘᴇ ᴛʜᴇ ᴍᴏᴠɪᴇ ᴏʀ ꜱᴇʀɪᴇꜱ ɴᴀᴍᴇ (ᴇ.ɢ., <code>Money Heist</code>).
-2️⃣ ꜰɪʟᴛᴇʀ ʙʏ <b>ꜱᴇᴀꜱᴏɴ, ᴇᴘɪꜱᴏᴅᴇ, ǫᴜᴀʟɪᴛʏ, ᴏʀ ʟᴀɴɢᴜᴀɢᴇ</b>.
-3️⃣ ᴄᴏᴍᴘʟᴇᴛᴇ 1-ᴛɪᴍᴇ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ (ᴏɴᴄᴇ ᴇᴠᴇʀʏ {} ʜᴏᴜʀꜱ) & ᴇɴᴊᴏʏ!</b>'''
-
-    ABOUT_TXT = '''<b>╭───[ 🤖 ʙᴏᴛ ɪɴꜰᴏʀᴍᴀᴛɪᴏɴ ]───⍟
-│
-├🔸 ɴᴀᴍᴇ : {}
-├🔸 ᴅᴀᴛᴀʙᴀꜱᴇ : ᴊꜱᴏɴ + ᴄʟᴏᴜᴅ ᴄʜᴀɴɴᴇʟ
-├🔸 ɪᴍᴅʙ : ᴀᴜᴛᴏ ᴘᴏꜱᴛᴇʀ & ʀᴀᴛɪɴɢꜱ
-├🔸 ᴘᴀʏᴍᴇɴᴛ : ᴅʏɴᴀᴍɪᴄ ᴜᴘɪ ǫʀ
-│
-╰─────────────────────⍟</b>'''
+Payment karne ke baad **isi chat mein Payment Screenshot bhejein** (ya {support} par bhejein). Admin verify karte hi aapka VIP activate ho jayega!"""

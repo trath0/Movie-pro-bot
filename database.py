@@ -1,99 +1,223 @@
-import os, re, json, time
+import json
+import os
+import re
+import time
+import difflib
+from datetime import datetime, timezone, timedelta
 from config import Config
 
 DB_FILE = "database.json"
+IST = timezone(timedelta(hours=5, minutes=30))
 
-def clean_text(text: str) -> str:
-    cleaned = re.sub(r"[._\-]+", " ", text.lower())
-    return re.sub(r"\s+", " ", cleaned).strip()
+def ist_now():
+    return datetime.now(IST)
 
-def parse_media_metadata(title: str) -> dict:
-    t = title.lower()
-    season_match = re.search(r"\b(?:s|season)\s*0?(\d{1,2})\b", t)
-    season = f"S{int(season_match.group(1)):02d}" if season_match else None
-    ep_match = re.search(r"\b(?:e|ep|episode)\s*0?(\d{1,3})\b", t)
-    episode = f"E{int(ep_match.group(1)):02d}" if ep_match else None
-    quality = "HD"
-    for q in ["2160p", "4k", "1080p", "720p", "480p", "360p", "hdrip", "bluray", "web-dl"]:
-        if q in t:
-            quality = q.upper()
-            break
-    langs = []
-    lang_map = {"hindi": "Hindi", "english": "English", "tamil": "Tamil", "telugu": "Telugu", "malayalam": "Malayalam", "kannada": "Kannada", "gujarati": "Gujarati", "dual": "Dual Audio", "multi": "Multi Audio"}
-    for key, val in lang_map.items():
-        if key in t and val not in langs:
-            langs.append(val)
-    language = ", ".join(langs) if langs else "Hindi/Orig"
-    return {"is_series": bool(season or episode), "season": season, "episode": episode, "quality": quality, "language": language}
+def format_ist(ts: int) -> str:
+    return datetime.fromtimestamp(ts, IST).strftime("%d %B %Y | %I:%M %p IST")
 
-def load_db():
-    default_data = {"movies": [], "users": {}, "vip": [], "settings": {"imdb": Config.IMDB_ENABLED, "watermark": Config.WATERMARK_TEXT, "result_mode": Config.RESULT_MODE}}
-    if not os.path.exists(DB_FILE):
-        return default_data
-    try:
-        with open(DB_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if "settings" not in data:
-                data["settings"] = default_data["settings"]
-            return data
-    except Exception:
-        return default_data
+TAG_CLEAN_RE = re.compile(r"(@\w+|https?://\S+|www\.\S+|\[.*?\]|\b(mkvcinemas|vegamovies|bollyflix|hdhub4u|filmyzilla|mp4moviez)\b)", re.I)
 
-def save_db(data):
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+def clean_filename(raw_name: str) -> str:
+    cleaned = TAG_CLEAN_RE.sub("", raw_name or "")
+    cleaned = re.sub(r"[._]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or raw_name or "Untitled_Media"
 
-def get_settings() -> dict:
-    return load_db().get("settings", {})
+class Database:
+    def __init__(self):
+        self.data = {
+            "files": [],
+            "users": {},
+            "banned": [],
+            "vip": {},
+            "verified": {},
+            "trial_used": [],
+            "referrals": {},
+            "redeem_keys": {},
+            "watchlist": {},
+            "reminders": {},
+            "ratings": {},
+            "search_counts": {},
+            "daily_stats": {"date": ist_now().strftime("%Y-%m-%d"), "searches": 0, "new_users": 0, "verifies": 0},
+            "upcoming": [],
+            "live_tv": [
+                {"category": "News", "name": "DD News Live", "url": "https://www.youtube.com/watch?v=9Auq9mYxFEE"},
+                {"category": "News", "name": "Aaj Tak Live", "url": "https://www.youtube.com/@aajtak/live"}
+            ],
+            "recap_links": {},
+            "db_channels": [Config.DB_CHANNEL_ID],
+            "fsub_channels": [Config.FORCE_CHANNEL] if Config.FORCE_CHANNEL else [],
+            "allowed_chats": [Config.DB_CHANNEL_ID, Config.LOG_CHANNEL_ID] if Config.LOG_CHANNEL_ID else [Config.DB_CHANNEL_ID],
+            "shorteners": [{"domain": Config.SHORTENER_DOMAIN, "api": Config.SHORTENER_API}] if Config.SHORTENER_API else [],
+            "settings": {
+                "imdb": True,
+                "result_mode": "dm",          # dm | group | channel | hybrid
+                "result_channel": Config.FORCE_CHANNEL,
+                "maintenance": False,
+                "protect_content": False,
+                "startup_user_notify": True,
+                "first_file_free": True,
+                "auto_post_channel": False,
+                "web_stream": True,
+                "ref_target": 5,
+                "ref_reward_days": 3,
+                "prices": {"7": 49, "30": 119, "90": 299},
+                "watermark": Config.WATERMARK_TEXT,
+                "guide_file_id": "",
+                "fonts": {
+                    "welcome": "normal",
+                    "vip": "normal",
+                    "upcoming": "normal",
+                    "search": "normal",
+                    "help": "normal"
+                }
+            }
+        }
+        self.load()
 
-def update_setting(key: str, value):
-    db = load_db()
-    db["settings"][key] = value
-    save_db(db)
+    def load(self):
+        if os.path.exists(DB_FILE):
+            try:
+                with open(DB_FILE, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    for k in self.data:
+                        if k in loaded:
+                            if isinstance(self.data[k], dict) and isinstance(loaded[k], dict):
+                                self.data[k].update(loaded[k])
+                            else:
+                                self.data[k] = loaded[k]
+            except Exception as e:
+                print(f"DB Load Error: {e}")
 
-def add_user(user_id: int):
-    db = load_db()
-    if str(user_id) not in db["users"]:
-        db["users"][str(user_id)] = 0
-        save_db(db)
+    def save(self):
+        try:
+            with open(DB_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"DB Save Error: {e}")
 
-def is_verified(user_id: int) -> bool:
-    db = load_db()
-    if user_id == Config.ADMIN_ID or user_id in db.get("vip", []):
+    def bump_stat(self, key: str):
+        today = ist_now().strftime("%Y-%m-%d")
+        if self.data["daily_stats"].get("date") != today:
+            self.data["daily_stats"] = {"date": today, "searches": 0, "new_users": 0, "verifies": 0}
+        self.data["daily_stats"][key] = self.data["daily_stats"].get(key, 0) + 1
+
+    def add_user(self, user_id: int) -> bool:
+        uid = str(user_id)
+        if uid not in self.data["users"]:
+            self.data["users"][uid] = int(time.time())
+            self.bump_stat("new_users")
+            self.save()
+            return True
+        return False
+
+    def add_file(self, msg_id: int, file_name: str, file_size: int, caption: str = "", chat_id: int = None) -> bool:
+        cid = chat_id or Config.DB_CHANNEL_ID
+        for item in self.data["files"]:
+            if item["msg_id"] == msg_id and item.get("chat_id", Config.DB_CHANNEL_ID) == cid:
+                return False
+        raw = file_name or (caption.split("\n")[0] if caption else f"Media_{msg_id}")
+        clean_name = clean_filename(raw)
+        self.data["files"].append({
+            "msg_id": msg_id,
+            "chat_id": cid,
+            "name": clean_name,
+            "size": file_size or 0,
+            "caption": clean_filename(caption),
+            "added_at": int(time.time())
+        })
+        self.save()
         return True
-    expiry = db.get("users", {}).get(str(user_id), 0)
-    return time.time() < expiry
 
-def set_verified(user_id: int):
-    db = load_db()
-    db["users"][str(user_id)] = time.time() + (Config.VERIFY_HOURS * 3600)
-    save_db(db)
+    def search_files(self, query: str):
+        q = query.lower().strip()
+        self.bump_stat("searches")
+        self.data["search_counts"][q] = self.data["search_counts"].get(q, 0) + 1
+        words = [w for w in re.split(r"\W+", q) if len(w) > 1] or [q]
+        results = []
+        for item in self.data["files"]:
+            haystack = f"{item['name']} {item.get('caption', '')}".lower()
+            if all(w in haystack for w in words):
+                results.append(item)
+        return results
 
-def add_movie_entry(entry: dict):
-    db = load_db()
-    if "msg_id" in entry:
-        if any(m.get("msg_id") == entry["msg_id"] for m in db["movies"]):
+    def fuzzy_suggestions(self, query: str, limit: int = 4):
+        q = query.lower().strip()
+        names = list({item["name"] for item in self.data["files"]})
+        matches = difflib.get_close_matches(q, [n.lower() for n in names], n=limit, cutoff=0.45)
+        out = []
+        for m in matches:
+            for n in names:
+                if n.lower() == m and n not in out:
+                    out.append(n)
+        return out
+
+    def get_file(self, msg_id: int):
+        for item in self.data["files"]:
+            if item["msg_id"] == msg_id:
+                return item
+        return None
+
+    def clean_duplicates(self) -> int:
+        seen = set()
+        unique = []
+        removed = 0
+        for item in self.data["files"]:
+            key = (item["name"].lower(), item["size"])
+            if key in seen:
+                removed += 1
+            else:
+                seen.add(key)
+                unique.append(item)
+        self.data["files"] = unique
+        self.save()
+        return removed
+
+    def is_vip(self, user_id: int) -> bool:
+        uid = str(user_id)
+        info = self.data["vip"].get(uid)
+        if not info:
             return False
-    meta = parse_media_metadata(entry.get("title", ""))
-    entry.update(meta)
-    db["movies"].append(entry)
-    save_db(db)
-    return True
+        exp = info["expiry"] if isinstance(info, dict) else info
+        if exp > time.time():
+            return True
+        del self.data["vip"][uid]
+        self.save()
+        return False
 
-def search_movies_db(query: str, season_filter=None, quality_filter=None, lang_filter=None):
-    db = load_db()
-    q_words = clean_text(query).split()
-    if not q_words:
-        return []
-    results = []
-    for idx, movie in enumerate(db["movies"]):
-        title_clean = clean_text(movie["title"])
-        if all(word in title_clean for word in q_words):
-            if season_filter and movie.get("season") != season_filter:
-                continue
-            if quality_filter and quality_filter.lower() not in movie.get("quality", "").lower():
-                continue
-            if lang_filter and lang_filter.lower() not in movie.get("language", "").lower():
-                continue
-            results.append((idx, movie))
-    return results
+    def add_vip(self, user_id: int, days: int, source: str = "Admin"):
+        uid = str(user_id)
+        now = int(time.time())
+        old = self.data["vip"].get(uid)
+        old_exp = (old["expiry"] if isinstance(old, dict) else old) or now
+        base = old_exp if old_exp > now else now
+        new_exp = base + (days * 86400)
+        self.data["vip"][uid] = {
+            "start": now,
+            "days": days,
+            "expiry": new_exp,
+            "source": source,
+            "reminded": False
+        }
+        self.save()
+        return self.data["vip"][uid]
+
+    def remove_vip(self, user_id: int):
+        uid = str(user_id)
+        if uid in self.data["vip"]:
+            del self.data["vip"][uid]
+            self.save()
+
+    def is_verified(self, user_id: int) -> bool:
+        if user_id == Config.ADMIN_ID or self.is_vip(user_id):
+            return True
+        uid = str(user_id)
+        return self.data["verified"].get(uid, 0) > time.time()
+
+    def set_verified(self, user_id: int):
+        uid = str(user_id)
+        self.data["verified"][uid] = int(time.time() + Config.VERIFY_HOURS * 3600)
+        self.bump_stat("verifies")
+        self.save()
+
+db = Database()
